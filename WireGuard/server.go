@@ -83,9 +83,34 @@ const (
 	onlineWithin = 3 * time.Minute
 )
 
+// limits are what a server may use. An app has room, a VPN extension doesn't.
+type limits struct {
+	boundInterface        bool  // ties the WireGuard socket to the hotspot's interface, see hostBind
+	memory                int64 // for SetMemoryLimit
+	cones, dials, conns   int   // per device, see the constants
+	totalConns            int   // for all devices together, 0 for no cap
+	tcpBuffer, tcpDefault int   // the largest and the first TCP buffer each way, per connection
+}
+
+var (
+	appLimits = limits{memory: 192 << 20, cones: maxCones, dials: maxDials, conns: maxConns,
+		tcpBuffer: 2 << 20, tcpDefault: 256 << 10}
+	// iOS ended the test extension at about 48 MB, and this process has other things in it than
+	// Go's heap. The per-device caps leave room for a few devices, and totalConns holds for more.
+	extensionLimits = limits{boundInterface: true, memory: 40 << 20, cones: 64, dials: 64, conns: 96, totalConns: 192,
+		tcpBuffer: 1 << 20, tcpDefault: 128 << 10}
+	current = appLimits
+)
+
 func init() {
 	// iOS ends a background app that grows too big. The GC works harder near this instead.
-	debug.SetMemoryLimit(192 << 20)
+	debug.SetMemoryLimit(current.memory)
+}
+
+// useExtensionLimits is for a server running in a VPN extension. Call it before Start.
+func useExtensionLimits() {
+	current = extensionLimits
+	debug.SetMemoryLimit(current.memory)
 }
 
 // Peer is one device: its public key and its address inside the tunnel.
@@ -195,10 +220,24 @@ type Server struct {
 	conns     map[netip.Addr]int
 	// The caps, see the constants. Tests lower them.
 	maxCones, maxDials, maxConns int
+	// For all devices together, 0 for no cap.
+	maxTotalConns int
 	// closed is set by Close. From then on handleTCP, track and cone let nothing new in.
 	closed bool
 	// forwarding counts the forwardTCP goroutines handleTCP let in, for Close to wait for.
 	forwarding sync.WaitGroup
+}
+
+// fullLocked says the devices together are at maxTotalConns.
+func (s *Server) fullLocked() bool {
+	if s.maxTotalConns == 0 {
+		return false
+	}
+	total := 0
+	for _, n := range s.conns {
+		total += n
+	}
+	return total >= s.maxTotalConns
 }
 
 // arrival is a TCP connection a device asked for, from its SYN until its dial ends.
@@ -212,20 +251,21 @@ type arrival struct {
 // Start listens for WireGuard on host:port with the server's private key. Peers come from SetPeers.
 func Start(host netip.Addr, port int, privateKey [32]byte) (*Server, error) {
 	s := &Server{
-		peers:    map[[32]byte]netip.Addr{},
-		keys:     map[netip.Addr][32]byte{},
-		names:    map[string]netip.Addr{},
-		shaken:   map[netip.Addr]time.Time{},
-		now:      time.Now,
-		flows:    map[netip.Addr]map[io.Closer]struct{}{},
-		cones:    map[netip.AddrPort]*cone{},
-		conesOf:  map[netip.Addr]int{},
-		arriving: map[stack.TransportEndpointID]*arrival{},
-		dials:    map[netip.Addr]int{},
-		conns:    map[netip.Addr]int{},
-		maxCones: maxCones,
-		maxDials: maxDials,
-		maxConns: maxConns,
+		peers:         map[[32]byte]netip.Addr{},
+		keys:          map[netip.Addr][32]byte{},
+		names:         map[string]netip.Addr{},
+		shaken:        map[netip.Addr]time.Time{},
+		now:           time.Now,
+		flows:         map[netip.Addr]map[io.Closer]struct{}{},
+		cones:         map[netip.AddrPort]*cone{},
+		conesOf:       map[netip.Addr]int{},
+		arriving:      map[stack.TransportEndpointID]*arrival{},
+		dials:         map[netip.Addr]int{},
+		conns:         map[netip.Addr]int{},
+		maxCones:      current.cones,
+		maxDials:      current.dials,
+		maxConns:      current.conns,
+		maxTotalConns: current.totalConns,
 		// Go's default keepalive probes every idle connection every 15 s, which keeps the cellular
 		// radio awake. Probing is still needed: when the device closes first, forwardTCP half-closes
 		// and waits for the remote, so a remote that silently went away would hold it forever.
@@ -247,8 +287,8 @@ func Start(host netip.Addr, port int, privateKey [32]byte) (*Server, error) {
 	s.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
 	// gVisor's defaults are 1 MB each way per connection. Smaller, auto-tuned buffers keep a page
 	// with dozens of connections well inside a background app's memory.
-	recv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 256 << 10, Max: 2 << 20}
-	send := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 256 << 10, Max: 2 << 20}
+	recv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: current.tcpDefault, Max: current.tcpBuffer}
+	send := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: current.tcpDefault, Max: current.tcpBuffer}
 	moderate := tcpip.TCPModerateReceiveBufferOption(true)
 	s.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recv)
 	s.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &send)
@@ -699,7 +739,7 @@ func (s *Server) handleTCP(id stack.TransportEndpointID, pkt *stack.PacketBuffer
 		}
 		owner := s.ownerLocked(addrPort(id.RemoteAddress, 0).Addr())
 		a = &arrival{owner: owner, key: s.keys[owner]}
-		a.refuse = !owner.IsValid() || s.dials[owner] >= s.maxDials || s.conns[owner] >= s.maxConns
+		a.refuse = !owner.IsValid() || s.dials[owner] >= s.maxDials || s.conns[owner] >= s.maxConns || s.fullLocked()
 		if !a.refuse {
 			s.dials[owner]++
 			s.conns[owner]++

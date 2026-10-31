@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"sync"
@@ -31,10 +32,17 @@ func (b *hostBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if b.c != nil {
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
-	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(b.host, port)))
+	// In a VPN extension a socket on the hotspot address binds without error and hears nothing,
+	// unless it's also tied to the hotspot's interface. Measured on an iPhone.
+	var listen net.ListenConfig
+	if current.boundInterface {
+		listen.Control = boundToInterface(b.host)
+	}
+	pc, err := listen.ListenPacket(context.Background(), "udp", netip.AddrPortFrom(b.host, port).String())
 	if err != nil {
 		return nil, 0, err
 	}
+	c := pc.(*net.UDPConn)
 	b.c = c
 	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		n, from, err := c.ReadFromUDPAddrPort(packets[0])
