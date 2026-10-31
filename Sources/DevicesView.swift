@@ -51,8 +51,15 @@ struct AddDeviceSection: View {
             } header: {
                 header
             } footer: {
-                Text("Scan it with WireGuard: + > Create from QR code.")
-                    .accessibilityIdentifier("add.steps")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Scan it with WireGuard: + > Create from QR code.")
+                        .accessibilityIdentifier("add.steps")
+                    if let url = model.configPageURL {
+                        Text("Can't scan? Join this hotspot on the device and open \(url) in its browser.")
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("add.address")
+                    }
+                }
             }
             .alert("Open in a browser", isPresented: Binding { pageAddress != nil } set: { if !$0 { pageAddress = nil } }) {
                 Button("OK") {}

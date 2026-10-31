@@ -50,6 +50,11 @@ final class AddDeviceTests: TetherUITestCase {
         XCTAssertLessThan(share.frame.maxX, page.frame.minX)
     }
 
+    func testTheCardShowsThePageAddress() {
+        launch(.sharing)
+        XCTAssertTrue(reveal(element("add.address")).label.contains("http://172.20.10.1"))
+    }
+
     func testTheBrowserButtonGivesThePageAddress() {
         launch(.sharing)
         reveal(element("add.page")).tap()
