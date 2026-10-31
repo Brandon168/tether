@@ -34,6 +34,41 @@ iPad, Mac or router  ──hotspot──▶  Tether on iPhone  ──cellular─
 
 Under the hood Tether runs a WireGuard server on UDP port 51820, on the hotspot address `172.20.10.1`. Each device connects with its WireGuard client, and everything goes through, calls and games included. WireGuard's own code decrypts the traffic and a small TCP/IP stack inside Tether ([gVisor](https://gvisor.dev)) makes each connection again from the iPhone. UDP behaves like a full-cone NAT, so calls and games can connect directly. No VPN entitlement or network extension is needed on the iPhone.
 
+## VPN mode (spike, not merged upstream)
+
+This branch adds an optional VPN mode for [issue #36](https://github.com/viktor-svirsky/tether/issues/36): the WireGuard server runs in a packet tunnel extension instead of the app, so Tether needs no silent audio and keeps sharing after it's force-quit. It's an unfinished reference, not a release. In testing it was much slower than audio mode: 70 to 85 Mbit/s against 400+ on one iPhone 17, on iOS 27.0.1. See the results in the issue.
+
+What you get depends on how you sign it:
+
+| How you sign | What happens |
+| --- | --- |
+| Free Apple ID, or a signing app, with the extension removed | Meant to run as normal Tether with silent audio. The VPN mode switch stays hidden, because Tether looks for the extension at launch. Not tested on a phone |
+| Free Apple ID, with the extension kept | Signing fails. Free accounts can't sign a Network Extension |
+| Paid Apple Developer account | Both modes, after the setup below. The switch appears under the add-device card. The tested build used a paid cert, signed outside Xcode |
+| Not signed | Doesn't install on an iPhone |
+
+**Without a paid account:** this branch always builds the extension, so a free Apple ID can't build it as it stands. Before step 3 of the install steps, delete these two lines under the `Tether` target's dependencies in `project.yml`, and leave the rest:
+
+```yaml
+      - target: TetherTunnel
+        embed: true
+```
+
+If you sideload a built IPA instead, choose to remove the app extension when your signing app asks. The other way is to delete `Payload/Tether.app/PlugIns` from the IPA before signing.
+
+**With a paid account:**
+
+1. Give the app and the extension (`<your app id>.tunnel`) the Network Extension capability with Packet Tunnel, and one App Group. This branch has no entitlements files yet, so add them, or sign with a profile that has both.
+2. Set `ExtensionChannel.group` in `Sources/ExtensionChannel.swift` to that App Group.
+3. Build, install, and turn on **VPN mode** at the bottom of Tether's main screen. iOS asks to add a VPN configuration.
+
+Things to know in VPN mode:
+
+- Turn VPN mode off before updating Tether. With it on, an update failed silently in testing.
+- Audio mode stays one switch away, with the same devices and keys. A failure in VPN mode shows an error and doesn't switch back by itself.
+- The app shares its setup file, private keys included, with the extension through the App Group, so only use a group that's yours.
+- Only one device was tested, and only on one carrier. Memory with several busy devices isn't measured.
+
 ## Install Tether on your iPhone
 
 You need an iPhone with iOS 17 or later and a plan with Personal Hotspot. Tether isn't in the App Store, so you install it yourself: with a signing app like SideStore or AltStore (easiest), or by building it on a Mac.
