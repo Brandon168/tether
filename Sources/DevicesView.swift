@@ -167,7 +167,10 @@ enum ReadyCode {
             return (made.qr, made.file)
         }
         let text = config()
-        let code = (id: ready.id, qr: QRCode.image(text), file: ConfigFile.write(text, named: "Tether"))
+        // Each device's file gets its own name, since WireGuard names the tunnel after the file and
+        // won't import a second tunnel with a name it already has.
+        let suffix = ready.address.split(separator: ".").last.map(String.init) ?? ""
+        let code = (id: ready.id, qr: QRCode.image(text), file: ConfigFile.write(text, named: suffix))
         made = code
         return (code.qr, code.file)
     }
