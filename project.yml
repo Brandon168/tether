@@ -23,6 +23,8 @@ targets:
     dependencies:
       - framework: WireGuard/build/TetherWG.xcframework
         embed: false # a static library, linked into the app
+      - target: TetherTunnel
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
@@ -55,6 +57,36 @@ targets:
         UIBackgroundModes: [audio]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+  TetherTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Tunnel
+      - Sources/ExtensionChannel.swift
+      - Sources/WireGuardServer.swift
+      - Sources/WireGuardSetup.swift
+      - Sources/HotspotSession.swift
+      - Sources/ConfigPage.swift
+      - Sources/ConfigPageServer.swift
+      - Sources/ShortcutReply.swift
+      - Sources/KeepAlivePolicy.swift
+      - Sources/Traffic.swift
+    dependencies:
+      - framework: WireGuard/build/TetherWG.xcframework
+        embed: false
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: TetherTunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSLocalNetworkUsageDescription: Tether accepts connections from your devices on the hotspot network.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).tunnel
   TetherUITests:
     type: bundle.ui-testing
     platform: iOS

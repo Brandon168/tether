@@ -65,6 +65,28 @@ final class Model: ObservableObject {
     @Published private(set) var expiryWarning: String?
 
     private let session: HotspotSession
+    private let servers: ServerSwitch
+    private let sound: SoundSwitch
+    /// Keeps running through the VPN extension instead of the silent sound.
+    @Published private(set) var vpnMode: Bool
+    var vpnAvailable: Bool { ExtensionServer.available }
+
+    /// Stops the server that's running. The next watcher round starts the other one.
+    func setVPNMode(_ on: Bool) {
+        guard on != vpnMode else { return }
+        servers.stop()
+        servers.useVPN = on
+        sound.off = on
+        vpnMode = on
+        UserDefaults.standard.set(on, forKey: "vpnMode")
+        if on { try? ExtensionChannel.save(session.setup) }
+        let vpn = servers.vpn
+        Task {
+            if on { await vpn.turnOn() } else { await vpn.turnOff() }
+            self.syncWithHotspot()
+        }
+    }
+
     private static let logger = Logger(subsystem: "com.vsvirskyi.phoneshare", category: "tether")
 
     #if DEBUG
@@ -79,8 +101,12 @@ final class Model: ObservableObject {
         #else
         let secrets: SecretStore = KeychainSecrets()
         #endif
-        session = HotspotSession(devices: WireGuardDevices(secrets: secrets), server: WireGuardServer(),
-                                 keepAlive: KeepAlive(log: Self.append), page: ConfigPageServer(),
+        let vpn = UserDefaults.standard.bool(forKey: "vpnMode") && ExtensionServer.available
+        vpnMode = vpn
+        servers = ServerSwitch(app: WireGuardServer(), vpn: ExtensionServer(log: Self.append), useVPN: vpn)
+        sound = SoundSwitch(sound: KeepAlive(log: Self.append), off: vpn)
+        session = HotspotSession(devices: WireGuardDevices(secrets: secrets), server: servers,
+                                 keepAlive: sound, page: ConfigPageServer(),
                                  sceneActive: UIApplication.shared.applicationState != .background,
                                  hotspotAddress: Interfaces.hotspotAddress, log: Self.append)
         session.willChange = { [weak self] in self?.objectWillChange.send() }
@@ -93,6 +119,10 @@ final class Model: ObservableObject {
         #endif
         refreshExpiryWarning()
         observeScene()
+        if vpnMode {
+            try? ExtensionChannel.save(session.setup)
+            Task { await servers.vpn.turnOn() }
+        }
         watcher = Task { [weak self] in
             while !Task.isCancelled {
                 self?.session.watch()

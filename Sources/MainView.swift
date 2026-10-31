@@ -61,12 +61,38 @@ struct MainView: View {
                 }
 
                 AddDeviceSection(model: model, first: model.wireGuardPeers.isEmpty)
+
+                if model.vpnAvailable {
+                    Section {
+                        Toggle("VPN mode", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
+                            .accessibilityIdentifier("app.vpnMode")
+                    } footer: {
+                        Text("Keeps Tether running without the silent sound, also after it closes. Routes none of this iPhone's traffic.")
+                    }
+                }
+
+                Section {
+                } footer: {
+                    Text(BuildInfo.text)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("app.version")
+                }
             }
             // The status card says what this screen is, so the root drops the big title. It's still set,
             // because the screens pushed from here use it for their back button.
             .navigationTitle("Tether")
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+}
+
+/// The version on screen, so an update can be confirmed. TetherBuild names the tether-ipa commit,
+/// added to Info.plist by build.yml, since the patches don't change upstream's build number.
+enum BuildInfo {
+    static var text: String {
+        let info = Bundle.main.infoDictionary
+        let version = "Version \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))"
+        return (info?["TetherBuild"] as? String).map { "\(version), build \($0)" } ?? version
     }
 }
 
