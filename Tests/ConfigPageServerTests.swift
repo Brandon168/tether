@@ -24,6 +24,8 @@ final class ConfigPageServerTests: XCTestCase {
             case .config: ConfigPage.config("[Interface]\n", fileName: "Tether-Device.conf")
             case .pageHead: ConfigPage.page(.ready).forHead
             case .configHead: ConfigPage.config("[Interface]\n", fileName: "Tether-Device.conf").forHead
+            case .status: ConfigPage.json(Data("{}".utf8))
+            case .statusHead: ConfigPage.json(Data("{}".utf8)).forHead
             case .notFound: ConfigPage.notFound
             case .notGet: ConfigPage.notGet
             case .malformed: ConfigPage.malformed
