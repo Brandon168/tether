@@ -16,6 +16,7 @@
 //   KeepAlive.swift, KeepAlivePolicy.swift  the silent sound that keeps Tether running
 //   DataMeter.swift     bytes per device per day, and the plan's allotment, Foundation only
 //   Notifier.swift      local notifications
+//   BatteryGuard.swift  stops sharing on a low battery, Foundation only
 //   FailoverWatch.swift  notices the house moving onto Tether and back, Foundation only
 
 import OSLog
@@ -155,6 +156,59 @@ final class Model: ObservableObject {
         }
     }
 
+    /// Stops sharing on a low battery that isn't charging, see `BatteryGuard`. Saved.
+    @Published private(set) var batteryGuard = Model.loadGuard()
+
+    struct Battery: Equatable {
+        /// 0 to 1, nil while iOS doesn't know.
+        var level: Double?
+        var charging: Bool
+        var lowPower: Bool
+    }
+
+    var battery: Battery {
+        let device = UIDevice.current
+        return Battery(level: device.batteryLevel < 0 ? nil : Double(device.batteryLevel),
+                       charging: device.batteryState == .charging || device.batteryState == .full,
+                       lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
+
+    func setBatteryGuard(enabled: Bool? = nil, threshold: Int? = nil) {
+        if let enabled { batteryGuard.enabled = enabled }
+        if let threshold { batteryGuard.threshold = threshold }
+        if let data = try? JSONEncoder().encode(batteryGuard) { UserDefaults.standard.set(data, forKey: "batteryGuard") }
+        syncWithHotspot()
+    }
+
+    private static func loadGuard() -> BatteryGuard {
+        UserDefaults.standard.data(forKey: "batteryGuard").flatMap { try? JSONDecoder().decode(BatteryGuard.self, from: $0) } ?? BatteryGuard()
+    }
+
+    /// Before every look at the hotspot: the guard decides whether Tether may share.
+    private func checkBattery() {
+        #if DEBUG
+        if demo != nil { return }
+        #endif
+        let now = battery
+        var g = batteryGuard
+        let changed = g.update(level: now.level, charging: now.charging)
+        if g != batteryGuard { batteryGuard = g }
+        session.held = g.holding
+        guard changed else { return }
+        let percent = now.level.map { "\(Int(($0 * 100).rounded()))%" } ?? "unknown"
+        if g.holding {
+            Self.append("battery guard: \(percent), not charging, stopping")
+            Notifier.post("Tether stopped: battery \(percent)",
+                          "Under \(g.threshold)% and not charging, so Tether stopped sharing and its keep-alive sound. It starts again on the charger (with the Start Tether automation) or at \(g.threshold + BatteryGuard.margin)%.",
+                          id: "battery")
+        } else {
+            Self.append("battery guard: \(percent), charging \(now.charging), sharing again")
+            if g.enabled {
+                Notifier.post("Tether is sharing again", now.charging ? "The iPhone is charging." : "The battery is back at \(percent).", id: "battery")
+            }
+        }
+    }
+
     /// The allotment in GB, the way the plan says it.
     func setAllotment(gigabytes: Int) {
         meter.allotment = UInt64(max(gigabytes, 1)) * 1_000_000_000
@@ -242,6 +296,8 @@ final class Model: ObservableObject {
         }
         #endif
         refreshExpiryWarning()
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        checkBattery()
         observeScene()
         if vpnMode {
             try? ExtensionChannel.save(session.setup)
@@ -249,6 +305,7 @@ final class Model: ObservableObject {
         }
         watcher = Task { [weak self] in
             while !Task.isCancelled {
+                self?.checkBattery()
                 self?.session.watch()
                 self?.noteEgress()
                 if let added = self?.meterTick() { self?.noteFailover(added) }
@@ -286,6 +343,7 @@ final class Model: ObservableObject {
 
     /// See `HotspotSession.syncWithHotspot`.
     func syncWithHotspot() {
+        checkBattery()
         session.syncWithHotspot()
     }
 
@@ -295,6 +353,7 @@ final class Model: ObservableObject {
         #if DEBUG
         if demo != nil { return true }
         #endif
+        checkBattery()
         return session.wake()
     }
 
@@ -334,6 +393,7 @@ final class Model: ObservableObject {
             }
         }
         observe(UIApplication.didBecomeActiveNotification) { model in
+            model.checkBattery()
             model.session.cameOnScreen()
             model.startSampler() // samples at once, then every second again
         }

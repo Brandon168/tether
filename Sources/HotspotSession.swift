@@ -85,6 +85,9 @@ final class HotspotSession {
     /// Only the on-screen sampler publishes connections and speeds, so it runs only while the app is on screen.
     /// False in a launch from a Shortcuts action, which happens in the background.
     var sceneActive: Bool
+    /// The battery guard holds Tether stopped (patch 0018): it shares nothing, as if the hotspot
+    /// were off, and the silent sound stops, so iOS may suspend Tether until it's woken again.
+    var held = false
 
     private let devices: WireGuardDevices
     private let server: WireGuardServing
@@ -139,7 +142,7 @@ final class HotspotSession {
     /// it appears and stops it when it goes away or changes, so it never listens anywhere else.
     func syncWithHotspot() {
         checkSetup()
-        let hotspot = hotspotAddress()
+        let hotspot = held ? nil : hotspotAddress()
         if running, hotspot != boundHost {
             log("hotspot address gone or changed, stopping")
             server.stop()
@@ -170,6 +173,11 @@ final class HotspotSession {
     /// `KeepAlivePolicy`. Once it stops, iOS suspends Tether, and it starts again when opened.
     private func keepAliveWhileSharing(hotspot: Bool) {
         let now = self.now()
+        if held {
+            waitingSince = now // the 10 minutes start again once it lets go
+            if keepAlive.playing { keepAlive.stop() }
+            return
+        }
         // On screen the wait keeps starting again, so the sound never stops there, and the 10 minutes
         // run from leaving the screen, to turn on Personal Hotspot in Settings, say.
         if hotspot { waitingSince = nil } else if sceneActive || waitingSince == nil { waitingSince = now }

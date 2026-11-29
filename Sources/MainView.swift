@@ -33,6 +33,18 @@ struct MainView: View {
                     }
                 }
 
+                if model.batteryGuard.holding {
+                    Section {
+                        Label {
+                            Text("Stopped on low battery. Tether shares again on the charger or at \(model.batteryGuard.threshold + BatteryGuard.margin)%.")
+                        } icon: {
+                            Image(systemName: "battery.25percent").foregroundStyle(.orange)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("battery.holding")
+                    }
+                }
+
                 // Above the QR code, so a reason it doesn't work and the way out are both here.
                 WireGuardProblemSection(model: model)
 
@@ -71,6 +83,18 @@ struct MainView: View {
                     } footer: {
                         Text("Keeps Tether running without the silent sound, also after it closes. Routes none of this iPhone's traffic.")
                     }
+                }
+
+                Section {
+                    Toggle("Stop on low battery", isOn: Binding(get: { model.batteryGuard.enabled }, set: { model.setBatteryGuard(enabled: $0) }))
+                        .accessibilityIdentifier("battery.guard")
+                    if model.batteryGuard.enabled {
+                        Stepper("Under \(model.batteryGuard.threshold)%",
+                                value: Binding(get: { model.batteryGuard.threshold }, set: { model.setBatteryGuard(threshold: $0) }),
+                                in: 5...50, step: 5)
+                    }
+                } footer: {
+                    Text("When not charging and under the threshold, Tether stops sharing and its keep-alive sound, and notifies. It shares again on the charger or \(BatteryGuard.margin) points over the threshold.")
                 }
 
                 Section {
