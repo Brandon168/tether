@@ -2,12 +2,50 @@
 
 package main
 
+/*
+#include <pthread.h>
+#include <pthread/qos.h>
+
+static int boostThread(void) {
+	return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+*/
+import "C"
+
 import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 )
+
+// boostThreads holds a goroutine on each of a few threads at once, so each lands on its own thread,
+// and raises that thread. A thread keeps its priority when it goes back to the pool.
+func boostThreads() int {
+	var raised atomic.Int32
+	var done sync.WaitGroup
+	hold := make(chan struct{})
+	for range runtime.GOMAXPROCS(0)*2 + 2 {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			if C.boostThread() == 0 {
+				raised.Add(1)
+			}
+			<-hold
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(hold)
+	done.Wait()
+	return int(raised.Load())
+}
 
 // boundToInterface ties a socket to the interface that has host, before it binds.
 func boundToInterface(host netip.Addr) func(network, address string, c syscall.RawConn) error {

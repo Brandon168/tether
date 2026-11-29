@@ -11,3 +11,6 @@ import (
 func boundToInterface(netip.Addr) func(network, address string, c syscall.RawConn) error {
 	return nil
 }
+
+// boostThreads is for iOS too.
+func boostThreads() int { return 0 }

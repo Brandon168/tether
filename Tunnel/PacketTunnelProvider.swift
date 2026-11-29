@@ -94,6 +94,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     boundHost = hotspot
                     loaded = setup
                     problem = nil
+                    _ = TetherWGBoostThreads()
                 } catch {
                     fail("\(error)")
                 }

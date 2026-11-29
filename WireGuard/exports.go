@@ -48,6 +48,14 @@ func TetherWGUseExtensionLimits() {
 	useExtensionLimits()
 }
 
+// TetherWGBoostThreads raises the Go threads' priority, for a server in a VPN extension. Threads
+// made later miss it, so call it again now and then. Returns how many it raised.
+//
+//export TetherWGBoostThreads
+func TetherWGBoostThreads() C.int {
+	return C.int(boostThreads())
+}
+
 // TetherWGStart listens on host:port. Returns nil, or an error message.
 //
 //export TetherWGStart
