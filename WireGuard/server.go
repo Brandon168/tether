@@ -97,8 +97,8 @@ var (
 		tcpBuffer: 2 << 20, tcpDefault: 256 << 10}
 	// iOS ended the test extension at about 48 MB, and this process has other things in it than
 	// Go's heap. The per-device caps leave room for a few devices, and totalConns holds for more.
-	extensionLimits = limits{boundInterface: true, memory: 34 << 20, cones: 64, dials: 64, conns: 96, totalConns: 192,
-		tcpBuffer: 256 << 10, tcpDefault: 64 << 10}
+	extensionLimits = limits{boundInterface: true, memory: 40 << 20, cones: 64, dials: 64, conns: 96, totalConns: 192,
+		tcpBuffer: 1 << 20, tcpDefault: 128 << 10}
 	current = appLimits
 )
 
