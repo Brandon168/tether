@@ -165,6 +165,9 @@ type Stats struct {
 	// Peers are each device's WireGuard byte counters and last handshake (patch 0016), for the
 	// app's data meter and status page. A router's clients count as the router.
 	Peers []PeerStat `json:"peers"`
+	// Destinations counts the distinct remote addresses the devices reached over TCP or UDP in the
+	// last few minutes, see dests.go: the app's failover alert needs more than a speed test's one.
+	Destinations int `json:"destinations"`
 }
 
 // PeerStat is one device's counters from wireguard-go: bytes received from it and sent to it,
@@ -249,6 +252,7 @@ type Server struct {
 	// forwarding counts the forwardTCP goroutines handleTCP let in, for Close to wait for.
 	forwarding sync.WaitGroup
 	started    time.Time // for the diagnostics, see diag.go
+	dests      destinations
 }
 
 // fullLocked says the devices together are at maxTotalConns.
@@ -616,6 +620,7 @@ func (s *Server) Stats() Stats {
 		}
 		st.Peers = append(st.Peers, p)
 	}
+	st.Destinations = s.dests.count(s.now())
 	return st
 }
 
@@ -809,6 +814,9 @@ func (s *Server) handleTCP(id stack.TransportEndpointID, pkt *stack.PacketBuffer
 		s.forwarding.Add(1)
 	}
 	s.mu.Unlock()
+	if !again {
+		s.dests.saw(addrPort(id.LocalAddress, 0).Addr(), s.now())
+	}
 	if !s.forwarder.HandlePacket(id, pkt) {
 		// A bad checksum, so no goroutine was started for it. A forwardTCP gVisor started for an
 		// earlier SYN with the same id may have taken the arrival already, and then ends it.

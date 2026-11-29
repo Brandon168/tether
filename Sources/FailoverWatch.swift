@@ -3,12 +3,16 @@ import Foundation
 /// Notices the house moving onto Tether (patch 0017): real traffic after a quiet spell, and the end
 /// of it. WireGuard keepalives (a few dozen bytes every 25 s) and a gateway monitor's pings
 /// (dpinger, one a second, about 15 KB a minute for each device that pings) stay well under
-/// `busyBytes`; a household browsing or streaming is far above it. Foundation only, for `swift test`.
+/// `busyBytes`; a household browsing or streaming is far above it. A speed test is busy too, but
+/// reaches one or two hosts, so it also takes `minDestinations` (patch 0032). Foundation only, for `swift test`.
 struct FailoverWatch {
     /// A minute with at least this many bytes, all devices together, is busy.
     static let busyBytes: UInt64 = 150_000
     /// This many busy minutes in a row start it, so one burst (a router's update check) doesn't.
     static let busyMinutes = 2
+    /// And the devices reached at least this many remote hosts in the last few minutes: a house
+    /// reaches dozens, a speed test one or two (its server, a DNS resolver), a gateway monitor none.
+    static let minDestinations = 4
     /// It ends after this long with no busy minute.
     static let quietFor: TimeInterval = 10 * 60
     /// While it lasts, an update at most this often.
@@ -34,8 +38,9 @@ struct FailoverWatch {
     private var lastBusy: Date?
     private var lastUpdate: Date?
 
-    /// Call on every watcher round, with nothing added too, so the end is noticed.
-    mutating func record(_ added: [String: UInt64], at now: Date) -> [Event] {
+    /// Call on every watcher round, with nothing added too, so the end is noticed. `destinations` is
+    /// the core's count of distinct remote hosts lately, nil when it doesn't count them.
+    mutating func record(_ added: [String: UInt64], destinations: Int? = nil, at now: Date) -> [Event] {
         let m = Int64((now.timeIntervalSince1970 / 60).rounded(.down))
         if let minute, m != minute { close(minute) }
         if minute != m { minute = m; minuteBytes = [:] }
@@ -48,7 +53,8 @@ struct FailoverWatch {
         if since == nil {
             // A busy minute so far counts at once, so it starts within the second busy minute.
             let continued = lastBusyMinute == m - 1 ? run : 0
-            if currentBusy, continued + 1 >= Self.busyMinutes {
+            // Busy but too few hosts waits: it starts once the run reaches enough of them.
+            if currentBusy, continued + 1 >= Self.busyMinutes, (destinations ?? Self.minDestinations) >= Self.minDestinations {
                 var by = continued > 0 ? runBytes : [:]
                 for (d, n) in minuteBytes { by[d, default: 0] += n }
                 let total = by.values.reduce(0, +)

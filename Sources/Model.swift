@@ -137,7 +137,7 @@ final class Model: ObservableObject {
 
     /// Notifies when the house moves onto Tether, every 30 minutes while it stays, and when it's back.
     private func noteFailover(_ added: [String: UInt64], now: Date = Date()) {
-        for event in failover.record(added, at: now) {
+        for event in failover.record(added, destinations: vpnMode ? nil : servers.app.destinations, at: now) {
             switch event {
             case let .started(device, _): Self.append("failover: real traffic through Tether, mostly \(deviceName(device))")
             case let .ended(bytes, _): Self.append("failover over: \(Format.bytes(bytes))")

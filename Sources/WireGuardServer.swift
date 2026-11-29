@@ -70,6 +70,9 @@ final class WireGuardServer {
     private(set) var egress: String?
     /// How many connections Wi-Fi mode refused for want of cellular, from the last `snapshot()`.
     private(set) var refused: UInt64 = 0
+    /// Distinct remote hosts the devices reached in the last few minutes, from the last `snapshot()`;
+    /// nil from a core that doesn't count them. See `FailoverWatch.minDestinations`.
+    private(set) var destinations: Int?
 
     /// The server's diagnostics as JSON (patch 0024), nil while it isn't running.
     static func diagnostics() -> String? {
@@ -100,6 +103,7 @@ final class WireGuardServer {
             connectedAddresses = []
             peerCounters = []
             egress = nil
+            destinations = nil
             return TrafficTotals()
         }
         connectedAddresses = Set(stats.connected)
@@ -109,6 +113,7 @@ final class WireGuardServer {
         }
         egress = stats.egress.flatMap { $0.isEmpty ? nil : $0 }
         refused = stats.refused ?? 0
+        destinations = stats.destinations
         return TrafficTotals(bytesUp: stats.up, bytesDown: stats.down)
     }
 
@@ -125,6 +130,7 @@ final class WireGuardServer {
         let egress: String?
         let refused: UInt64?
         let peers: [GoPeer]?
+        let destinations: Int?
     }
 
     private struct GoPeer: Decodable {

@@ -166,7 +166,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         lastCounters = counters
         let names = Dictionary((loaded?.serverPeers ?? []).map { ($0.address, $0.name) }, uniquingKeysWith: { a, _ in a })
-        for event in failover.record(added, at: now) {
+        for event in failover.record(added, destinations: server.destinations, at: now) {
             let text = FailoverNotice.text(event, device: { names[$0] ?? $0 }, period: nil, now: now)
             Notifier.post(text.title, text.body, id: "failover")
         }

@@ -94,6 +94,7 @@ func (s *Server) handleUDP(id stack.TransportEndpointID, pkt *stack.PacketBuffer
 		return true
 	}
 	c.sentTo(dst)
+	s.dests.saw(dst.Addr(), s.now())
 	payload := pkt.Data().AsRange().ToSlice()
 	select {
 	case c.out <- outgoing{dst, payload}:
