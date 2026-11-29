@@ -256,8 +256,8 @@ struct RestoreSheet: View {
             Text("Devices: \(backup.setup.peers.count)")
         }
         Section {
-            if let on = backup.vpnMode { LabeledContent("VPN mode", value: on ? "on" : "off") }
-            if let on = backup.wifiMode { LabeledContent("Wi-Fi mode", value: on ? "on" : "off") }
+            if let on = backup.vpnMode { LabeledContent("Keep running with a VPN", value: on ? "on" : "off") }
+            if let on = backup.wifiMode { LabeledContent("Share over home Wi-Fi", value: on ? "on" : "off") }
             if let g = backup.batteryGuard { LabeledContent("Stop on low battery", value: g.enabled ? "under \(g.threshold)%" : "off") }
             if let m = backup.meter {
                 LabeledContent("Data allotment", value: "\(m.allotment / 1_000_000_000) GB, resets on day \(m.resetDay)")

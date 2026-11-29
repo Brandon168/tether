@@ -92,7 +92,7 @@ final class ExtensionServer: WireGuardServing {
             }
         } catch {
             log("VPN mode: \(error)")
-            problem = "VPN mode: \(error.localizedDescription)"
+            problem = "Keep running with a VPN: \(error.localizedDescription)"
             running = false
         }
     }

@@ -56,6 +56,29 @@ struct MainView: View {
                     }
                 }
 
+                // How it shares: the two switches that change what Tether does, before the devices
+                // that use it. Home Wi-Fi decides where WireGuard listens and where traffic leaves;
+                // background VPN only decides what keeps Tether running.
+                Section {
+                    Toggle("Share over home Wi-Fi", isOn: Binding(get: { model.wifiMode }, set: { model.setWiFiMode($0) }))
+                        .accessibilityIdentifier("app.wifiMode")
+                } header: {
+                    Text("How it shares")
+                } footer: {
+                    Text(wifiModeFooter)
+                        .accessibilityIdentifier("app.wifiModeFooter")
+                }
+
+                if model.vpnAvailable {
+                    Section {
+                        Toggle("Keep running with a VPN", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
+                            .accessibilityIdentifier("app.vpnMode")
+                    } footer: {
+                        Text("Runs Tether's server in a VPN extension, so it keeps sharing in the background without the silent sound, also after Tether closes. The VPN carries none of this iPhone's own traffic. Turn it off before installing a Tether update, then on again.")
+                            .accessibilityIdentifier("app.vpnModeFooter")
+                    }
+                }
+
                 if !model.wireGuardPeers.isEmpty {
                     Section("Devices") {
                         ForEach(model.wireGuardPeers) { peer in
@@ -78,15 +101,6 @@ struct MainView: View {
 
                 DataSection(model: model)
 
-                if model.vpnAvailable {
-                    Section {
-                        Toggle("VPN mode", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
-                            .accessibilityIdentifier("app.vpnMode")
-                    } footer: {
-                        Text("Keeps Tether running without the silent sound, also after it closes. Routes none of this iPhone's traffic.")
-                    }
-                }
-
                 Section {
                     Toggle("Stop on low battery", isOn: Binding(get: { model.batteryGuard.enabled }, set: { model.setBatteryGuard(enabled: $0) }))
                         .accessibilityIdentifier("battery.guard")
@@ -95,6 +109,8 @@ struct MainView: View {
                                 value: Binding(get: { model.batteryGuard.threshold }, set: { model.setBatteryGuard(threshold: $0) }),
                                 in: 5...50, step: 5)
                     }
+                } header: {
+                    Text("Battery and automation")
                 } footer: {
                     Text("When not charging and under the threshold, Tether stops sharing and its keep-alive sound, and notifies. It shares again on the charger or \(BatteryGuard.margin) points over the threshold.")
                 }
@@ -108,14 +124,6 @@ struct MainView: View {
                     .accessibilityIdentifier("app.chargerHint")
                 } footer: {
                     Text("iOS can suspend Tether after its keep-alive sound stops. Plugging in then wakes it again.")
-                }
-
-                Section {
-                    Toggle("Wi-Fi mode", isOn: Binding(get: { model.wifiMode }, set: { model.setWiFiMode($0) }))
-                        .accessibilityIdentifier("app.wifiMode")
-                } footer: {
-                    Text(wifiModeFooter)
-                        .accessibilityIdentifier("app.wifiModeFooter")
                 }
 
                 BackupSection(model: model, picking: $pickingBackup, panel: $backupPanel)
@@ -139,7 +147,7 @@ struct MainView: View {
 
     private var wifiModeFooter: String {
         guard model.wifiMode else {
-            return "For a router on this iPhone's Wi-Fi network, as a backup internet connection over cellular. No Personal Hotspot needed."
+            return "Off: devices join this iPhone's Personal Hotspot. On: a router on the same Wi-Fi network as this iPhone connects to it, and its traffic leaves over cellular, as a backup internet connection. No Personal Hotspot needed."
         }
         let endpoint = "\(model.wireGuardEndpoint):\(WireGuardSetup.port)"
         let cellular = switch model.egress {
@@ -147,7 +155,7 @@ struct MainView: View {
         case "none"?: " No cellular data right now, so connections are refused rather than sent over Wi-Fi."
         case let name?: " Cellular: \(name)."
         }
-        return "WireGuard listens on \(endpoint) for the router, and everything leaves over cellular, never Wi-Fi. Give this iPhone a fixed address on the router, and add the router with the code above.\(cellular)"
+        return "WireGuard listens on \(endpoint) for the router, and everything leaves over cellular, never Wi-Fi. Give this iPhone a fixed address on the router, and add the router under Devices below.\(cellular)"
     }
 }
 
@@ -294,7 +302,7 @@ struct StatusCard: View {
                     Text(headline)
                         .font(.headline)
                         .accessibilityIdentifier("status.headline")
-                    Text(model.wifiMode ? "To stop, turn off Wi-Fi mode and Personal Hotspot." : "To stop, turn off Personal Hotspot.")
+                    Text(model.wifiMode ? "To stop, turn off Share over home Wi-Fi and Personal Hotspot." : "To stop, turn off Personal Hotspot.")
                         .font(.subheadline)
                         .accessibilityIdentifier("status.stopHint")
                 } else if model.running {

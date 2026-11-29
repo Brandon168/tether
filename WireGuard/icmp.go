@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -48,7 +50,22 @@ const (
 	// at least pingUnanswered requests went out meanwhile.
 	pingSilence    = 2 * pingWait
 	pingUnanswered = 5
+	// probeWait is how long a reachability probe may take, see probePing. dpinger counts a later
+	// reply as lost anyway.
+	probeWait = 5 * time.Second
+	// maxProbes caps the probes running at once, for all devices.
+	maxProbes = 32
 )
+
+// Probe fallback (patch 0025). In the VPN extension the ping socket gets no echo reply at all,
+// measured on an iPhone: 704 requests out, 0 replies, while the same code in the app gets every
+// one. The code and the socket are the same in both, and the extension's connected TCP sockets on
+// the same cellular interface work, so iOS doesn't deliver ICMP to an unconnected socket of a
+// packet tunnel provider. A router's gateway monitor that only pings would then mark Tether down
+// for good. So while real replies don't come, each request is also answered by a TCP connection
+// to the destination's port 443 over the same cellular path: a reply with the handshake's real
+// latency when the host answers (a refused port answers too), nothing when it doesn't. A real
+// reply, when one comes, wins: each request is answered once, by whichever is first.
 
 // serverAddr is the server's side of the tunnel, the first address in tunnelNet. No device gets it.
 var serverAddr = netip.MustParseAddr("10.7.0.1")
@@ -71,7 +88,8 @@ type pinger struct {
 	queue chan echoRequest
 	// conn, pinned and opened belong to sendPings. conn is nil until opened, and after iOS closed it.
 	conn   *net.UDPConn
-	pinned int // the interface conn is pinned to, 0 for none
+	pinned int        // the interface conn is pinned to, 0 for none
+	bound  netip.Addr // the address conn is bound to, invalid for any
 	opened time.Time
 	// dead says the receiver of conn stopped, so sendPings opens a new one.
 	dead    chan struct{}
@@ -81,6 +99,11 @@ type pinger struct {
 	failed     int
 	answered   atomic.Int64
 	unanswered atomic.Int32
+	// realAt is when any socket last got a real echo reply, 0 for never, and realMissed counts the
+	// requests sent since. Unlike answered they survive a reopen. See probing.
+	realAt     atomic.Int64
+	realMissed atomic.Int32
+	probes     chan struct{} // the running probes, at most maxProbes
 	// running is sendPings, for closePings to wait for.
 	running sync.WaitGroup
 
@@ -136,6 +159,7 @@ func (s *Server) answerPing(src, dst netip.Addr, m header.ICMPv4) {
 
 func (s *Server) startPinging() {
 	s.pings.queue = make(chan echoRequest, 256)
+	s.pings.probes = make(chan struct{}, maxProbes)
 	s.pings.waiting = map[uint16]waitingPing{}
 	s.pings.of = map[netip.Addr]int{}
 	s.pings.running.Add(1)
@@ -177,6 +201,7 @@ func (s *Server) sendPing(p echoRequest) {
 	}
 	// Where it leaves: nothing pinned outside Wi-Fi mode, cellular in it, or not at all.
 	index := 0
+	var local netip.Addr
 	if cellularOnly.Load() {
 		i, ok := cellular.pick(false)
 		if !ok {
@@ -184,9 +209,20 @@ func (s *Server) sendPing(p echoRequest) {
 			return
 		}
 		index = i.index
+		if current.boundInterface {
+			// In the extension the socket also binds to the cellular address (patch 0025), in case
+			// iOS delivers replies to a bound socket where it doesn't to one on any address.
+			local = firstIPv4(i.addrs)
+		}
 	}
-	if !s.openPings() {
+	if !s.openPingsOn(local) {
 		return
+	}
+	if s.pings.conn != nil && s.pings.bound.IsValid() && s.pings.bound != local {
+		s.reopenPings("the cellular address changed")
+		if !s.openPingsOn(local) {
+			return
+		}
 	}
 	if index != s.pings.pinned {
 		var failed error
@@ -207,8 +243,15 @@ func (s *Server) sendPing(p echoRequest) {
 	}
 	// A send that can't go fails after pingWriteWait instead of holding every later request.
 	s.pings.conn.SetWriteDeadline(time.Now().Add(pingWriteWait))
+	probe := s.probing()
+	s.pings.realMissed.Add(1)
+	if probe {
+		s.probePing(p, id)
+	}
 	if _, err := s.pings.conn.WriteToUDPAddrPort(echoRequestBytes(id, p.m.Sequence(), p.m.Payload()), netip.AddrPortFrom(p.dst, 0)); err != nil {
-		s.pings.take(id, p.dst, time.Now())
+		if !probe {
+			s.pings.take(id, p.dst, time.Now())
+		}
 		diag.pingWriteFailed.Add(1)
 		note(&diag.lastPingError, err)
 		if s.pings.failed++; s.pings.failed >= pingFailures {
@@ -241,8 +284,9 @@ func (s *Server) reopenPings(reason string) {
 	s.pings.conn, s.pings.dead = nil, nil
 }
 
-// openPings opens the socket when there's none, at most once a second. False when there's none.
-func (s *Server) openPings() bool {
+// openPingsOn opens the socket when there's none, at most once a second, bound to local or to any
+// address when local is invalid. False when there's none.
+func (s *Server) openPingsOn(local netip.Addr) bool {
 	if s.pings.conn != nil {
 		return true
 	}
@@ -250,11 +294,17 @@ func (s *Server) openPings() bool {
 		return false
 	}
 	s.pings.opened = time.Now()
-	conn, err := listenPing()
+	conn, err := openPingSocket(local)
+	if err != nil && local.IsValid() {
+		log.Printf("tether: ping on %v: %v", local, err)
+		local = netip.Addr{}
+		conn, err = openPingSocket(local)
+	}
 	if err != nil {
 		log.Printf("tether: ping: %v", err)
 		return false
 	}
+	s.pings.bound = local
 	dead := make(chan struct{})
 	s.pings.conn, s.pings.pinned, s.pings.dead = conn, 0, dead
 	s.pings.failed = 0
@@ -277,32 +327,93 @@ func (s *Server) receivePings(conn *net.UDPConn) {
 		if err != nil {
 			return
 		}
+		diag.pingReads.Add(1)
 		m := header.ICMPv4(buf[:n])
 		if len(m) < header.ICMPv4MinimumSize || m.Type() != header.ICMPv4EchoReply {
+			diag.lastPingRead.Store(&event{Text: fmt.Sprintf("%d bytes from %v, not an echo reply (first byte %#x)", n, from.Addr(), buf[0]), At: time.Now()})
 			continue
 		}
+		// A real reply, matched or not: the socket hears, so the probes can stop.
+		s.pings.realAt.Store(time.Now().UnixNano())
+		s.pings.realMissed.Store(0)
 		w, ok := s.pings.take(m.Ident(), from.Addr().Unmap(), time.Now())
 		if !ok {
-			continue // another app's, or one that waited too long
+			diag.lastPingRead.Store(&event{Text: fmt.Sprintf("echo reply id %d from %v, nothing waiting", m.Ident(), from.Addr()), At: time.Now()})
+			continue // another app's, one that waited too long, or one a probe answered
 		}
 		diag.pingReplies.Add(1)
 		s.pings.answered.Store(time.Now().UnixNano())
 		s.pings.unanswered.Store(0)
 		s.count(false, len(m.Payload()))
-		packets := echoReply(w.dst, w.device, w.id, m.Sequence(), m.Payload(), s.nextID())
-		s.mu.Lock()
-		// A reply whose owner went since, a removed device or a router that lost the role, is dropped.
-		if !s.closed && s.ownerLocked(w.device) == w.owner {
-			for _, p := range packets {
-				s.tun.inject(p)
-			}
-		}
-		s.mu.Unlock()
+		s.replyToDevice(w, m.Sequence(), m.Payload())
 	}
 }
 
+// replyToDevice hands the device its echo reply.
+func (s *Server) replyToDevice(w waitingPing, seq uint16, payload []byte) {
+	packets := echoReply(w.dst, w.device, w.id, seq, payload, s.nextID())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A reply whose owner went since, a removed device or a router that lost the role, is dropped.
+	if !s.closed && s.ownerLocked(w.device) == w.owner {
+		for _, p := range packets {
+			s.tun.inject(p)
+		}
+	}
+}
+
+// probing says real replies aren't coming: pingUnanswered requests went out since the last one,
+// which is over pingSilence ago or never was.
+func (s *Server) probing() bool {
+	at := s.pings.realAt.Load()
+	return s.pings.realMissed.Load() >= pingUnanswered && (at == 0 || time.Since(time.Unix(0, at)) > pingSilence)
+}
+
+// probePing answers the request that went out as id with a TCP connection to its destination,
+// see the probe fallback above. The connection closes as soon as it's made.
+func (s *Server) probePing(p echoRequest, id uint16) {
+	select {
+	case s.pings.probes <- struct{}{}:
+	default:
+		return // too many running: this one gets the real reply or none
+	}
+	diag.probeSent.Add(1)
+	s.pings.running.Add(1)
+	go func() {
+		defer func() { <-s.pings.probes; s.pings.running.Done() }()
+		ctx, cancel := context.WithTimeout(s.ctx, probeWait)
+		defer cancel()
+		c, err := s.dial(ctx, "tcp4", netip.AddrPortFrom(p.dst, 443).String())
+		if err == nil {
+			c.Close()
+		} else if !errors.Is(err, syscall.ECONNREFUSED) {
+			diag.probeFailed.Add(1)
+			note(&diag.lastProbeError, err)
+			return // unreachable, or no answer in time: no reply, like a lost ping
+		}
+		w, ok := s.pings.take(id, p.dst, time.Now())
+		if !ok {
+			return // a real reply came first, or it waited too long
+		}
+		diag.probeReplies.Add(1)
+		s.replyToDevice(w, p.m.Sequence(), p.m.Payload())
+	}()
+}
+
+func firstIPv4(addrs []netip.Addr) netip.Addr {
+	for _, a := range addrs {
+		if a = a.Unmap(); a.Is4() {
+			return a
+		}
+	}
+	return netip.Addr{}
+}
+
+// openPingSocket is listenPing. Tests swap it, since Linux CI can't open ICMP sockets.
+var openPingSocket = listenPing
+
 // listenPing opens a datagram ICMP socket, which needs no privileges on Darwin.
-func listenPing() (*net.UDPConn, error) {
+func listenPing(local netip.Addr) (*net.UDPConn, error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP)
 	if err != nil {
 		return nil, os.NewSyscallError("socket", err)
@@ -314,7 +425,11 @@ func listenPing() (*net.UDPConn, error) {
 			return nil, os.NewSyscallError("setsockopt", err)
 		}
 	}
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{}); err != nil {
+	var sa syscall.SockaddrInet4
+	if local.IsValid() {
+		sa.Addr = local.As4()
+	}
+	if err := syscall.Bind(fd, &sa); err != nil {
 		syscall.Close(fd)
 		return nil, os.NewSyscallError("bind", err)
 	}

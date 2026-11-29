@@ -8,7 +8,7 @@ import AppIntents
 struct StartTetherIntent: AppIntent {
     static var title: LocalizedStringResource = "Start Tether"
     static var description = IntentDescription(
-        "Wakes Tether in the background, the same as opening it. It shares as soon as a device joins Personal Hotspot in the next 10 minutes, or at once in Wi-Fi mode. Put it after Set Personal Hotspot, or in a personal automation for When Charger Is Connected, which also lets a low-battery stop share again.")
+        "Wakes Tether in the background, the same as opening it. It shares as soon as a device joins Personal Hotspot in the next 10 minutes, or at once when sharing over home Wi-Fi. Put it after Set Personal Hotspot, or in a personal automation for When Charger Is Connected, which also lets a low-battery stop share again.")
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {

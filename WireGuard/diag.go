@@ -43,6 +43,12 @@ var diag struct {
 	// The ping socket, see icmp.go.
 	pingSent, pingReplies, pingWriteFailed, pingReopened atomic.Uint64
 	lastPingError, lastPingReopen                        atomic.Pointer[event]
+	// pingReads counts everything the ping socket read; lastPingRead is the last one that
+	// answered nothing. The probes answer for the socket while real replies don't come (patch 0025).
+	pingReads                            atomic.Uint64
+	lastPingRead                         atomic.Pointer[event]
+	probeSent, probeReplies, probeFailed atomic.Uint64
+	lastProbeError                       atomic.Pointer[event]
 	// toDeviceDropped counts packets for a device dropped because wireguard-go was behind.
 	toDeviceDropped atomic.Uint64
 	// wgSendFailed counts the WireGuard socket's failed sends to a device.
@@ -83,13 +89,20 @@ func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }
 func mb(b uint64) float64 { return round1(float64(b) / (1 << 20)) }
 
 type pingDiag struct {
-	Sent        uint64 `json:"sent"`
-	Replies     uint64 `json:"replies"`
-	WriteFailed uint64 `json:"writeFailed"`
-	Reopened    uint64 `json:"reopened"`
-	Waiting     int    `json:"waiting"`
-	LastError   *event `json:"lastError,omitempty"`
-	LastReopen  *event `json:"lastReopen,omitempty"`
+	Sent         uint64 `json:"sent"`
+	Replies      uint64 `json:"replies"`
+	WriteFailed  uint64 `json:"writeFailed"`
+	Reopened     uint64 `json:"reopened"`
+	Waiting      int    `json:"waiting"`
+	LastError    *event `json:"lastError,omitempty"`
+	LastReopen   *event `json:"lastReopen,omitempty"`
+	Reads        uint64 `json:"reads"`
+	LastRead     *event `json:"lastRead,omitempty"`
+	Probing      bool   `json:"probing"`
+	ProbeSent    uint64 `json:"probeSent"`
+	ProbeReplies uint64 `json:"probeReplies"`
+	ProbeFailed  uint64 `json:"probeFailed"`
+	LastProbe    *event `json:"lastProbeError,omitempty"`
 }
 
 type goDiag struct {
@@ -156,6 +169,10 @@ func (s *Server) diagnostics() []byte {
 	r.Ping.Sent, r.Ping.Replies = diag.pingSent.Load(), diag.pingReplies.Load()
 	r.Ping.WriteFailed, r.Ping.Reopened = diag.pingWriteFailed.Load(), diag.pingReopened.Load()
 	r.Ping.LastError, r.Ping.LastReopen = diag.lastPingError.Load(), diag.lastPingReopen.Load()
+	r.Ping.Reads, r.Ping.LastRead = diag.pingReads.Load(), diag.lastPingRead.Load()
+	r.Ping.Probing = s.probing()
+	r.Ping.ProbeSent, r.Ping.ProbeReplies, r.Ping.ProbeFailed = diag.probeSent.Load(), diag.probeReplies.Load(), diag.probeFailed.Load()
+	r.Ping.LastProbe = diag.lastProbeError.Load()
 	r.ToDeviceDropped = diag.toDeviceDropped.Load()
 	r.WGSendFailed, r.LastWGSendError = diag.wgSendFailed.Load(), diag.lastWGSendError.Load()
 	used, percent := cpuSince()
