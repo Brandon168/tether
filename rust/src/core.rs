@@ -47,7 +47,7 @@ const QUEUE_LEN: usize = 1024;
 const READ_BATCH: usize = 64;
 
 pub const WAKER: Token = Token(0);
-const WG_BASE: usize = 1;
+pub const WG_BASE: usize = 1;
 pub const ICMP: Token = Token(16);
 pub const TCP_BASE: usize = 1 << 20;
 pub const CONE_BASE: usize = 2 << 20;
@@ -288,8 +288,8 @@ pub struct Core {
     static_public: PublicKey,
     limiter: Arc<RateLimiter>,
     wg: Vec<UdpSocket>,
-    /// The WireGuard sockets that refused a send and wait for writable.
-    wg_blocked: bool,
+    /// What goes out on the WireGuard sockets: this wakeup's batch, and what waits for writable.
+    wgout: crate::wgout::WgOut,
     pub peers: HashMap<u32, PeerState>,
     by_key: HashMap<[u8; 32], u32>,
     by_addr: HashMap<IpAddr, u32>,
@@ -312,8 +312,6 @@ pub struct Core {
     ip_id: u16,
     pub started: SystemTime,
     pub epoch: Instant,
-    /// Packets for devices, encrypted, waiting for a WireGuard socket to take them.
-    outq: VecDeque<(Vec<u8>, SocketAddr, usize)>,
     buf: Vec<u8>,
     out: Vec<u8>,
     pub scratch: Vec<u8>,
@@ -352,7 +350,7 @@ impl Core {
             static_public,
             limiter,
             wg,
-            wg_blocked: false,
+            wgout: Default::default(),
             peers: HashMap::new(),
             by_key: HashMap::new(),
             by_addr: HashMap::new(),
@@ -372,7 +370,6 @@ impl Core {
             ip_id: 0,
             started: SystemTime::now(),
             epoch,
-            outq: VecDeque::new(),
             buf: vec![0u8; 65536],
             out: vec![0u8; 65536 + 64],
             scratch: vec![0u8; 65536],
@@ -402,6 +399,8 @@ impl Core {
         let mut events = Events::with_capacity(256);
         let mut next_tick = Instant::now() + Duration::from_secs(1);
         loop {
+            // This wakeup's packets go out together before the thread sleeps.
+            self.wgout.flush(&self.wg, &self.poll);
             let now = Instant::now();
             let mut timeout = next_tick.saturating_duration_since(now);
             let t = self.now();
@@ -424,7 +423,7 @@ impl Core {
                     }
                     t if (WG_BASE..WG_BASE + 8).contains(&t) => {
                         if ev.is_writable() {
-                            self.flush_out();
+                            self.wgout.drain(&mut self.wg, &self.poll);
                         }
                         if ev.is_readable() {
                             self.read_wg(t - WG_BASE);
@@ -440,6 +439,7 @@ impl Core {
             }
             if self.stopping {
                 self.close_all();
+                self.wgout.flush(&self.wg, &self.poll);
                 return;
             }
             self.run_stack();
@@ -535,7 +535,7 @@ impl Core {
                 if let Some((ep, via)) = peer.endpoint {
                     peer.tx += b.len() as u64;
                     let n = b.len();
-                    send_wg(&self.wg, &mut self.outq, &mut self.wg_blocked, &self.poll, &self.out[..n], ep, via);
+                    self.wgout.send(&self.wg, &self.poll, &self.out[..n], ep, via);
                 }
             }
             TunnResult::Err(_) | TunnResult::Done => {}
@@ -546,30 +546,11 @@ impl Core {
     /// Sends a packet the server built itself, unless the queue to the devices is full.
     pub fn inject(&mut self, packets: &[Vec<u8>]) {
         for p in packets {
-            if self.outq.len() >= QUEUE_LEN {
+            if self.wgout.queue_full() {
                 DIAG.lock().unwrap().to_device_dropped += 1;
                 continue;
             }
             self.to_device(p);
-        }
-    }
-
-    fn flush_out(&mut self) {
-        while let Some((b, ep, via)) = self.outq.pop_front() {
-            match self.wg[via].send_to(&b, ep) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.outq.push_front((b, ep, via));
-                    return;
-                }
-                Err(e) => wg_send_failed(&e),
-            }
-        }
-        if self.wg_blocked {
-            self.wg_blocked = false;
-            for (i, s) in self.wg.iter_mut().enumerate() {
-                let _ = self.poll.registry().reregister(s, Token(WG_BASE + i), Interest::READABLE);
-            }
         }
     }
 
@@ -621,7 +602,7 @@ impl Core {
                     }
                     peer.tx += b.len() as u64;
                     let n = b.len();
-                    send_wg(&self.wg, &mut self.outq, &mut self.wg_blocked, &self.poll, &self.out[..n], from, via);
+                    self.wgout.send(&self.wg, &self.poll, &self.out[..n], from, via);
                     first = false;
                 }
                 TunnResult::WriteToTunnelV4(b, src) => {
@@ -860,7 +841,7 @@ impl Core {
             {
                 peer.tx += b.len() as u64;
                 let n = b.len();
-                send_wg(&self.wg, &mut self.outq, &mut self.wg_blocked, &self.poll, &self.out[..n], ep, via);
+                self.wgout.send(&self.wg, &self.poll, &self.out[..n], ep, via);
             }
         }
         self.tcp_tick();
@@ -887,46 +868,6 @@ impl Core {
         self.cones_close_all();
         self.pings_close();
     }
-}
-
-fn send_wg(
-    wg: &[UdpSocket],
-    outq: &mut VecDeque<(Vec<u8>, SocketAddr, usize)>,
-    blocked: &mut bool,
-    poll: &Poll,
-    b: &[u8],
-    ep: SocketAddr,
-    via: usize,
-) {
-    if !outq.is_empty() {
-        if outq.len() < QUEUE_LEN {
-            outq.push_back((b.to_vec(), ep, via));
-        } else {
-            DIAG.lock().unwrap().to_device_dropped += 1;
-        }
-        return;
-    }
-    match wg[via].send_to(b, ep) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            outq.push_back((b.to_vec(), ep, via));
-            if !*blocked {
-                *blocked = true;
-                for (i, s) in wg.iter().enumerate() {
-                    // mio's sockets need &mut to reregister; the fd is the same either way.
-                    let mut fd = mio::unix::SourceFd(&std::os::fd::AsRawFd::as_raw_fd(s));
-                    let _ = poll.registry().reregister(&mut fd, Token(WG_BASE + i), Interest::READABLE | Interest::WRITABLE);
-                }
-            }
-        }
-        Err(e) => wg_send_failed(&e),
-    }
-}
-
-fn wg_send_failed(e: &io::Error) {
-    let mut d = DIAG.lock().unwrap();
-    d.wg_send_failed += 1;
-    d.last_wg_send_error = Some(diag::Event::now(e.to_string()));
 }
 
 pub fn unmap(a: IpAddr) -> IpAddr {

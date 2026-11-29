@@ -14,6 +14,7 @@ mod speedtest;
 mod sys;
 mod tcp;
 mod udp;
+mod wgout;
 
 pub use crate::core::{Peer, Server, Settings};
 
