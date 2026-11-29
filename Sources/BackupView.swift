@@ -4,10 +4,14 @@ import UniformTypeIdentifiers
 /// Backup and restore on the main screen (patch 0021), see `SetupBackup`. For a reinstall that
 /// loses the Keychain, a new signing team say: restoring keeps the server key, so every device and
 /// router keeps working without being set up again.
+///
+/// The section only sets `panel` and `picking`: the sheet and the file picker hang off the whole list
+/// (`backupPresenters`), because a List builds its rows lazily, and a sheet attached to a row closes
+/// when the row is rebuilt or scrolled away, as the keyboard coming up does.
 struct BackupSection: View {
     @ObservedObject var model: Model
-    @State private var picking = false
-    @State private var panel: Panel?
+    @Binding var picking: Bool
+    @Binding var panel: Panel?
 
     struct PickedFile {
         let name: String
@@ -33,26 +37,16 @@ struct BackupSection: View {
                 .accessibilityIdentifier("backup.make")
             Button("Restore from Backup…") { picking = true }
                 .accessibilityIdentifier("backup.restore")
-                .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
-                    guard case let .success(url) = result else { return }
-                    panel = .restore(Self.read(url))
-                }
         } header: {
             Text("Backup")
         } footer: {
             Text("A file with the WireGuard keys, every device and the settings, encrypted with a passphrase you choose. Restoring it after a reinstall brings them back, so no device needs adding again.")
         }
-        .sheet(item: $panel) { panel in
-            switch panel {
-            case .backup: BackupSheet(model: model)
-            case let .restore(file): RestoreSheet(model: model, file: file)
-            }
-        }
     }
 
     /// A backup is a few KB: anything over 5 MB isn't one. The limit holds during the read itself,
     /// not by the file's size metadata, which can be missing or stale: at most one byte past it is read.
-    private static func read(_ url: URL) -> PickedFile {
+    static func read(_ url: URL) -> PickedFile {
         let limit = 5_000_000
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -60,6 +54,22 @@ struct BackupSection: View {
         defer { try? handle?.close() }
         let data = (try? handle?.read(upToCount: limit + 1)) ?? nil
         return PickedFile(name: url.lastPathComponent, data: (data?.count ?? 0) > limit ? nil : data)
+    }
+}
+
+extension View {
+    /// The backup sheet and file picker, on a view that stays put while they're up (see `BackupSection`).
+    func backupPresenters(model: Model, picking: Binding<Bool>, panel: Binding<BackupSection.Panel?>) -> some View {
+        fileImporter(isPresented: picking, allowedContentTypes: [.item]) { result in
+            guard case let .success(url) = result else { return }
+            panel.wrappedValue = .restore(BackupSection.read(url))
+        }
+        .sheet(item: panel) { which in
+            switch which {
+            case .backup: BackupSheet(model: model)
+            case let .restore(file): RestoreSheet(model: model, file: file)
+            }
+        }
     }
 }
 

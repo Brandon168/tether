@@ -3,6 +3,8 @@ import SwiftUI
 struct MainView: View {
     @ObservedObject private var model = Model.shared
     @Environment(\.dynamicTypeSize) private var textSize
+    @State private var pickingBackup = false
+    @State private var backupPanel: BackupSection.Panel?
 
     /// A device's name and state side by side. At the accessibility text sizes they'd break words
     /// ("Connect-ed"), so the state goes under the name.
@@ -116,7 +118,7 @@ struct MainView: View {
                         .accessibilityIdentifier("app.wifiModeFooter")
                 }
 
-                BackupSection(model: model)
+                BackupSection(model: model, picking: $pickingBackup, panel: $backupPanel)
 
                 Section {
                 } footer: {
@@ -129,6 +131,7 @@ struct MainView: View {
             // because the screens pushed from here use it for their back button.
             .navigationTitle("Tether")
             .toolbar(.hidden, for: .navigationBar)
+            .backupPresenters(model: model, picking: $pickingBackup, panel: $backupPanel)
             // The data warnings and the failover alerts are notifications. iOS asks only once.
             .task { Notifier.askOnce() }
         }
