@@ -275,7 +275,7 @@ class TetherUITestCase: XCTestCase {
     /// Toolbar buttons, drawn by the system in its own tint.
     static let systemButtons: Set<String> = ["Cancel", "Done"]
     /// Tether's elements that use only `.secondary` text, the plain button tint or the system's red for a destructive button.
-    static let systemStyled: Set<String> = ["wireguard.reset", "device.remove", "add.steps", "add.address"]
+    static let systemStyled: Set<String> = ["wireguard.reset", "device.remove", "add.steps", "add.address", "app.version"]
 
     /// The audit without contrast, for a screen that is scrolled (see `audit`).
     var structuralAudit: XCUIAccessibilityAuditType {

@@ -15,8 +15,9 @@ final class DevicesTests: TetherUITestCase {
 
     func testDeviceRowsHaveNoAddressesOrByteLines() {
         launch(.sharing)
-        reveal(element("device.iPad"))
-        assertNowhere(text(containing: "172.20.10"), text(containing: "10.7.0"), text(containing: "Downloaded"),
+        // The add-device card below shows the hotspot address, so this looks at the row.
+        XCTAssertFalse(reveal(element("device.iPad")).label.contains("172.20.10"))
+        assertNowhere(text(containing: "10.7.0"), text(containing: "Downloaded"),
                       app.staticTexts["Active"])
     }
 

@@ -61,12 +61,29 @@ struct MainView: View {
                 }
 
                 AddDeviceSection(model: model, first: model.wireGuardPeers.isEmpty)
+
+                Section {
+                } footer: {
+                    Text(BuildInfo.text)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("app.version")
+                }
             }
             // The status card says what this screen is, so the root drops the big title. It's still set,
             // because the screens pushed from here use it for their back button.
             .navigationTitle("Tether")
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+}
+
+/// The version on screen, so an update can be confirmed. TetherBuild names the commit it was built from,
+/// added to Info.plist by the build, next to the build number.
+enum BuildInfo {
+    static var text: String {
+        let info = Bundle.main.infoDictionary
+        let version = "Version \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))"
+        return (info?["TetherBuild"] as? String).map { "\(version), build \($0)" } ?? version
     }
 }
 
