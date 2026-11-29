@@ -183,6 +183,34 @@ func TetherWGStats() *C.char {
 	return C.CString(string(b))
 }
 
+// TetherWGDiagnostics returns the diagnostics as JSON (patch 0024, see diag.go), or nil when the
+// server isn't running. Devices read the same at http://10.7.0.1/status.json.
+//
+//export TetherWGDiagnostics
+func TetherWGDiagnostics() *C.char {
+	mu.Lock()
+	s := server
+	mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return C.CString(string(s.diagnostics()))
+}
+
+// TetherWGSetInfo gives the diagnostics a JSON object of Swift's about the process: its starts,
+// how the last one ended, the thermal state. Anything that isn't JSON is ignored.
+//
+//export TetherWGSetInfo
+func TetherWGSetInfo(info *C.char) {
+	if info == nil {
+		return
+	}
+	b := json.RawMessage(C.GoString(info))
+	if json.Valid(b) {
+		diag.info.Store(&b)
+	}
+}
+
 //export TetherWGFree
 func TetherWGFree(p *C.char) { C.free(unsafe.Pointer(p)) }
 

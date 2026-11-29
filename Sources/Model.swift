@@ -239,7 +239,25 @@ final class Model: ObservableObject {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        return ((try? encoder.encode(status)) ?? Data("{}".utf8)) + Data("\n".utf8)
+        let body = (try? encoder.encode(status)) ?? Data("{}".utf8)
+        return withDiagnostics(body) + Data("\n".utf8)
+    }
+
+    /// The WireGuard server's diagnostics under "diagnostics" (patch 0024): the app's own server's,
+    /// or in VPN mode the extension's last sample, which carries its own "now". A suspended app
+    /// serves nothing, so http://10.7.0.1/status.json over the tunnel has the extension's at once.
+    private func withDiagnostics(_ body: Data) -> Data {
+        var text: String?
+        if vpnMode {
+            ExtensionChannel.post(ExtensionChannel.sample) // for the next request
+            text = ExtensionChannel.readStatus(within: 120)?.diag
+        } else if servers.app.running {
+            text = WireGuardServer.diagnostics()
+        }
+        guard let text, let diag = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
+              var object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return body }
+        object["diagnostics"] = diag
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? body
     }
 
     /// The connected devices from the last snapshot, also off screen where the sampler doesn't publish them.

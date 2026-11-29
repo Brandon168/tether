@@ -247,6 +247,7 @@ type Server struct {
 	closed bool
 	// forwarding counts the forwardTCP goroutines handleTCP let in, for Close to wait for.
 	forwarding sync.WaitGroup
+	started    time.Time // for the diagnostics, see diag.go
 }
 
 // fullLocked says the devices together are at maxTotalConns.
@@ -283,6 +284,7 @@ func StartOn(hosts []netip.Addr, port int, privateKey [32]byte) (*Server, error)
 		names:         map[string]netip.Addr{},
 		shaken:        map[netip.Addr]time.Time{},
 		now:           time.Now,
+		started:       time.Now(),
 		flows:         map[netip.Addr]map[io.Closer]struct{}{},
 		cones:         map[netip.AddrPort]*cone{},
 		conesOf:       map[netip.Addr]int{},
@@ -873,15 +875,22 @@ func (s *Server) forwardTCP(r *tcp.ForwarderRequest) {
 	}
 	src := addrPort(id.RemoteAddress, 0).Addr()
 	dst := addrPort(id.LocalAddress, id.LocalPort)
+	if !a.refuse && dst.Addr() == serverAddr && dst.Port() == statusPort {
+		s.serveStatus(r, id, a, src)
+		return
+	}
 	if a.refuse || !forwardable(dst.Addr()) {
 		refuse()
 		return
 	}
 	out, err := s.dial(s.ctx, "tcp", dst.String())
 	if err != nil {
+		diag.dialFailed.Add(1)
+		note(&diag.lastDialError, err)
 		refuse()
 		return
 	}
+	diag.dialOK.Add(1)
 	// out is tracked from here, so SetPeers or Close can close it while the device's side is
 	// made, and end that too. It waits for the device's ACK, which never comes when the device's
 	// key just went or the stack is closed.
@@ -1062,6 +1071,7 @@ func (t *stackTun) WriteNotify() {
 	select {
 	case t.incoming <- v:
 	default:
+		diag.toDeviceDropped.Add(1)
 		v.Release()
 	}
 }

@@ -106,6 +106,8 @@ func (b *hostBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 	for _, buf := range bufs {
 		if _, err := c.WriteToUDPAddrPort(buf, e.AddrPort); err != nil {
+			diag.wgSendFailed.Add(1)
+			note(&diag.lastWGSendError, err)
 			return err
 		}
 	}

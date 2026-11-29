@@ -268,6 +268,7 @@ func (t *stackTun) inject(p []byte) {
 	case <-t.done:
 		v.Release()
 	default:
+		diag.toDeviceDropped.Add(1)
 		v.Release()
 	}
 }

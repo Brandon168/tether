@@ -35,6 +35,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
+                RunRecord.stopped(reason: reason.rawValue)
                 self.server?.stop()
                 self.timer?.cancel()
                 self.monitor.cancel()
@@ -46,6 +47,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     @MainActor
     private func begin() {
         TetherWGUseExtensionLimits()
+        noteStart()
         server = WireGuardServer()
         drop()
         ExtensionChannel.observe(ExtensionChannel.reload) { MainActor.assumeIsolated { self.sync() } }
@@ -59,6 +61,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 self?.sync()
+                self?.setInfo()
             }
         }
         timer.resume()
@@ -118,6 +121,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         publish(always: false)
     }
 
+    /// Counts this start and says how the run before it ended, for the diagnostics (patch 0024). A
+    /// run that ended without stopTunnel was ended by iOS: over its memory limit, CPU, or a crash.
+    @MainActor
+    private func noteStart() {
+        previousEnd = RunRecord.started()
+        setInfo()
+    }
+
+    private var previousEnd = ""
+    private let startedAt = Date()
+
+    /// What only Swift knows, for TetherWGDiagnostics and http://10.7.0.1/status.json.
+    @MainActor
+    private func setInfo() {
+        let thermal = ["nominal", "fair", "serious", "critical"]
+        let state = ProcessInfo.processInfo.thermalState.rawValue
+        let info: [String: Any] = [
+            "process": "extension", "build": BuildNumber.text, "starts": RunRecord.starts,
+            "startedAt": ISO8601DateFormatter().string(from: startedAt), "previousEnd": previousEnd,
+            "thermalState": state < thermal.count ? thermal[state] : "\(state)",
+            "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "wifiMode": WiFiMode.on, "listening": boundHost ?? "", "problem": problem ?? "",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return }
+        text.withCString { TetherWGSetInfo(UnsafeMutablePointer(mutating: $0)) }
+    }
+
     @MainActor
     private func fail(_ message: String) {
         problem = message
@@ -132,11 +163,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             status.up = totals.bytesUp
             status.down = totals.bytesDown
             status.connected = server.connectedAddresses.sorted()
+            if always { status.diag = WireGuardServer.diagnostics() }
         }
         if always || status.connected != published.connected || status.problem != published.problem {
             ExtensionChannel.write(status)
         }
+        status.diag = nil // only the app's samples carry it, so it never counts as a change
         published = status
+    }
+}
+
+/// The extension's starts and how each run ended, across launches (patch 0024).
+enum RunRecord {
+    private static let defaults = UserDefaults.standard
+
+    static var starts: Int { defaults.integer(forKey: "runStarts") }
+
+    /// Counts a start and returns how the run before it ended.
+    static func started() -> String {
+        let count = starts + 1
+        defaults.set(count, forKey: "runStarts")
+        defer {
+            defaults.set(true, forKey: "runOpen")
+            defaults.removeObject(forKey: "runEnd")
+        }
+        if count == 1 { return "none, first start" }
+        if let end = defaults.string(forKey: "runEnd") { return end }
+        return defaults.bool(forKey: "runOpen") ? "ended by iOS without a stop (memory or CPU limit, or a crash)" : "unknown"
+    }
+
+    static func stopped(reason: Int) {
+        defaults.set("stopped, reason \(reason), at \(ISO8601DateFormatter().string(from: Date()))", forKey: "runEnd")
+        defaults.set(false, forKey: "runOpen")
     }
 }
 

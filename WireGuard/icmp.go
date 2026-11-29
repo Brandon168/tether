@@ -1,12 +1,14 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +40,14 @@ const (
 	maxPings = 64
 	// maxEcho is the biggest echo request, header included, that goes out.
 	maxEcho = 8192
+	// pingWriteWait is how long a send may wait on the socket before it counts as failed.
+	pingWriteWait = time.Second
+	// pingFailures is how many sends in a row may fail before the socket is opened again.
+	pingFailures = 3
+	// pingSilence is how long a socket may send without any reply before it's opened again, when
+	// at least pingUnanswered requests went out meanwhile.
+	pingSilence    = 2 * pingWait
+	pingUnanswered = 5
 )
 
 // serverAddr is the server's side of the tunnel, the first address in tunnelNet. No device gets it.
@@ -66,6 +76,11 @@ type pinger struct {
 	// dead says the receiver of conn stopped, so sendPings opens a new one.
 	dead    chan struct{}
 	readers sync.WaitGroup
+	// failed counts conn's sends that failed in a row. answered is when conn last got a reply, or
+	// was opened, in UnixNano, and unanswered counts the requests it sent since. See sendPing.
+	failed     int
+	answered   atomic.Int64
+	unanswered atomic.Int32
 	// running is sendPings, for closePings to wait for.
 	running sync.WaitGroup
 
@@ -181,6 +196,7 @@ func (s *Server) sendPing(p echoRequest) {
 		if failed != nil {
 			log.Printf("tether: ping socket can't be pinned: %v", failed)
 			cellular.refused.Add(1)
+			s.reopenPings(fmt.Sprintf("can't pin: %v", failed))
 			return
 		}
 		s.pings.pinned = index
@@ -189,11 +205,40 @@ func (s *Server) sendPing(p echoRequest) {
 	if !ok {
 		return
 	}
+	// A send that can't go fails after pingWriteWait instead of holding every later request.
+	s.pings.conn.SetWriteDeadline(time.Now().Add(pingWriteWait))
 	if _, err := s.pings.conn.WriteToUDPAddrPort(echoRequestBytes(id, p.m.Sequence(), p.m.Payload()), netip.AddrPortFrom(p.dst, 0)); err != nil {
 		s.pings.take(id, p.dst, time.Now())
+		diag.pingWriteFailed.Add(1)
+		note(&diag.lastPingError, err)
+		if s.pings.failed++; s.pings.failed >= pingFailures {
+			s.reopenPings(fmt.Sprintf("%d sends failed in a row: %v", s.pings.failed, err))
+		}
 		return
 	}
+	s.pings.failed = 0
+	diag.pingSent.Add(1)
 	s.count(true, len(p.m.Payload()))
+	// Sends that go out but never get an answer, from any host, mean a socket iOS no longer
+	// delivers for, and nothing else would ever replace it.
+	if s.pings.unanswered.Add(1) >= pingUnanswered && time.Since(time.Unix(0, s.pings.answered.Load())) > pingSilence {
+		s.reopenPings(fmt.Sprintf("no reply in %v to %d requests", pingSilence, s.pings.unanswered.Load()))
+	}
+}
+
+// reopenPings drops the socket, so the next request opens a new one (patch 0024). The cellular
+// interface can leave a long-lived socket failing every send (ENOBUFS) or answered by nothing,
+// and before this the ping socket was replaced only when its read failed, so a router's gateway
+// monitor saw 100% loss until sharing restarted. Runs on sendPings' goroutine, which owns conn.
+func (s *Server) reopenPings(reason string) {
+	if s.pings.conn == nil {
+		return
+	}
+	log.Printf("tether: ping socket opened again: %s", reason)
+	diag.pingReopened.Add(1)
+	diag.lastPingReopen.Store(&event{Text: reason, At: time.Now()})
+	s.pings.conn.Close() // ends its receiver, whose dead channel nobody waits for any more
+	s.pings.conn, s.pings.dead = nil, nil
 }
 
 // openPings opens the socket when there's none, at most once a second. False when there's none.
@@ -212,6 +257,9 @@ func (s *Server) openPings() bool {
 	}
 	dead := make(chan struct{})
 	s.pings.conn, s.pings.pinned, s.pings.dead = conn, 0, dead
+	s.pings.failed = 0
+	s.pings.answered.Store(time.Now().UnixNano())
+	s.pings.unanswered.Store(0)
 	s.pings.readers.Add(1)
 	go func() {
 		defer s.pings.readers.Done()
@@ -237,6 +285,9 @@ func (s *Server) receivePings(conn *net.UDPConn) {
 		if !ok {
 			continue // another app's, or one that waited too long
 		}
+		diag.pingReplies.Add(1)
+		s.pings.answered.Store(time.Now().UnixNano())
+		s.pings.unanswered.Store(0)
 		s.count(false, len(m.Payload()))
 		packets := echoReply(w.dst, w.device, w.id, m.Sequence(), m.Payload(), s.nextID())
 		s.mu.Lock()

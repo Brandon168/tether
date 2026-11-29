@@ -71,6 +71,11 @@ final class WireGuardServer {
     /// How many connections Wi-Fi mode refused for want of cellular, from the last `snapshot()`.
     private(set) var refused: UInt64 = 0
 
+    /// The server's diagnostics as JSON (patch 0024), nil while it isn't running.
+    static func diagnostics() -> String? {
+        take(TetherWGDiagnostics())
+    }
+
     /// Gives memory Go's GC has freed back to iOS, on a memory warning.
     func freeMemory() {
         if running { TetherWGFreeMemory() }

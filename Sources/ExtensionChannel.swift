@@ -27,6 +27,8 @@ enum ExtensionChannel {
         var down: UInt64 = 0
         var connected: [String] = []
         var problem: String?
+        /// The server's diagnostics JSON (patch 0024), when the app asked for a sample.
+        var diag: String?
     }
 
     private struct Stamped: Codable {
