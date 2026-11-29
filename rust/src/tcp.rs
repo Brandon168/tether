@@ -1,0 +1,592 @@
+//! TCP: smoltcp ends each device connection, and an iPhone socket makes it again. A SYN is
+//! counted against its device's caps and its dial starts at once; smoltcp holds the SYN-ACK until
+//! the dial is made, and a refused dial is a reset, so the device sees what it would from the host.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use mio::net::TcpStream;
+use mio::{Interest, Token};
+use slab::Slab;
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::tcp::{self, State};
+use smoltcp::wire::{IpAddress, IpEndpoint};
+
+use crate::core::{Core, DIAL_TIMEOUT, DRAIN_BASE, MAX_IN_FLIGHT, TCP_BASE};
+use crate::diag::{DIAG, Event};
+use crate::net::{self, SERVER_ADDR, STATUS_PORT};
+use crate::sys;
+
+enum Phase {
+    /// The iPhone-side connect is under way. The SYN-ACK waits for it.
+    Dialing(Instant),
+    Open,
+    /// A connection to 10.7.0.1:80, answered with the diagnostics.
+    Status(Instant, Vec<u8>, bool),
+}
+
+pub struct Conn {
+    handle: SocketHandle,
+    owner: IpAddr,
+    stream: Option<TcpStream>,
+    phase: Phase,
+    /// What the edge-triggered poll last said of the iPhone socket.
+    readable: bool,
+    writable: bool,
+    remote_eof: bool,
+    shut_wr: bool,
+    /// When the remote last sent, or the device closed its side, whichever is later.
+    heard: Instant,
+    /// Aborted: removed once smoltcp has sent its reset.
+    dead: bool,
+    tuple: (SocketAddr, SocketAddr),
+}
+
+/// A connection smoltcp is done with whose upload the iPhone socket hasn't taken yet.
+struct Drain {
+    owner: IpAddr,
+    stream: TcpStream,
+    pending: Vec<u8>,
+    off: usize,
+    until: Instant,
+}
+
+/// How long a connection the device has closed may wait for the remote's next byte.
+const HALF_OPEN_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a closed connection's last upload may take to leave.
+const DRAIN_WAIT: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub struct Tcp {
+    conns: Slab<Conn>,
+    drains: Slab<Drain>,
+    by_tuple: HashMap<(SocketAddr, SocketAddr), usize>,
+    /// Each device's connections being dialed, and all its connections, dialing or open.
+    pub dials: HashMap<IpAddr, usize>,
+    pub open: HashMap<IpAddr, usize>,
+    dialing: usize,
+}
+
+fn release(m: &mut HashMap<IpAddr, usize>, k: IpAddr) {
+    if let Some(v) = m.get_mut(&k) {
+        *v -= 1;
+        if *v == 0 {
+            m.remove(&k);
+        }
+    }
+}
+
+fn endpoint(a: SocketAddr) -> IpEndpoint {
+    let addr = match a.ip() {
+        IpAddr::V4(v) => IpAddress::Ipv4(v),
+        IpAddr::V6(v) => IpAddress::Ipv6(v),
+    };
+    IpEndpoint::new(addr, a.port())
+}
+
+fn note_dial_error(e: String) {
+    let mut d = DIAG.lock().unwrap();
+    d.dial_failed += 1;
+    d.last_dial_error = Some(Event::now(e));
+}
+
+impl Core {
+    /// The connections by smoltcp state, and the ones still draining an upload, for the diagnostics.
+    pub fn tcp_states(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut m = std::collections::BTreeMap::new();
+        for (_, c) in self.tcp.conns.iter() {
+            let st = self.sockets.get::<tcp::Socket>(c.handle).state();
+            let mut k = format!("{st}");
+            if c.shut_wr && !c.remote_eof {
+                k += " (device closed, waiting on remote)";
+            }
+            *m.entry(k).or_default() += 1;
+        }
+        if !self.tcp.drains.is_empty() {
+            m.insert("draining".into(), self.tcp.drains.len());
+        }
+        m
+    }
+
+    pub fn tcp_count(&self) -> (usize, usize) {
+        (self.tcp.open.values().sum(), self.tcp.dials.values().sum())
+    }
+
+    /// A TCP packet from a device, owned by owner.
+    pub fn tcp_packet(&mut self, owner: IpAddr, p: Vec<u8>) {
+        let Some((src, dst)) = net::addresses(&p) else { return };
+        let off = if p[0] >> 4 == 4 { ((p[0] & 0xf) as usize) * 4 } else { 40 };
+        if p.len() < off + 14 {
+            return;
+        }
+        let sport = u16::from_be_bytes([p[off], p[off + 1]]);
+        let dport = u16::from_be_bytes([p[off + 2], p[off + 3]]);
+        let flags = p[off + 13];
+        let (syn, ack) = (flags & 0x02 != 0, flags & 0x10 != 0);
+        let tuple = (SocketAddr::new(src, sport), SocketAddr::new(dst, dport));
+        if let Some(&id) = self.tcp.by_tuple.get(&tuple) {
+            if syn && matches!(self.tcp.conns[id].phase, Phase::Dialing(_)) {
+                return; // sent again while the dial is under way
+            }
+            self.dev.rx.push_back(p);
+            return;
+        }
+        if !syn || ack {
+            self.dev.rx.push_back(p); // nothing has it: smoltcp answers with a reset
+            return;
+        }
+        if self.tcp.dialing >= MAX_IN_FLIGHT {
+            return; // dropped, and the device sends it again
+        }
+        let minute = self.minute();
+        self.dests.saw(dst, minute);
+        let status = dst == IpAddr::V4(SERVER_ADDR) && dport == STATUS_PORT;
+        let s = &self.settings;
+        let total: usize = self.tcp.open.values().sum();
+        let refuse = self.tcp.dials.get(&owner).copied().unwrap_or(0) >= s.dials
+            || self.tcp.open.get(&owner).copied().unwrap_or(0) >= s.conns
+            || (s.total_conns > 0 && total >= s.total_conns)
+            || (!status && !net::forwardable(dst));
+        if refuse {
+            self.dev.rx.push_back(p);
+            return;
+        }
+        let mut stream = None;
+        if !status {
+            match self.dial(tuple.1) {
+                Ok(st) => stream = Some(st),
+                Err(e) => {
+                    note_dial_error(e);
+                    self.dev.rx.push_back(p);
+                    return;
+                }
+            }
+        }
+        // What came before goes through smoltcp first, so this SYN is the only one a listening
+        // socket can take.
+        let t = self.now();
+        self.iface.poll(t, &mut self.dev, &mut self.sockets);
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; self.settings.tcp_rx]),
+            tcp::SocketBuffer::new(vec![0u8; self.settings.tcp_tx]),
+        );
+        sock.set_nagle_enabled(false);
+        sock.set_congestion_control(tcp::CongestionControl::Cubic);
+        // A device that leaves the hotspot never closes its connections. Keepalive finds them.
+        sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(60)));
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+        sock.pause_synack(!status);
+        if sock.listen(endpoint(tuple.1)).is_err() {
+            return;
+        }
+        let handle = self.sockets.add(sock);
+        let phase = if status { Phase::Status(Instant::now() + Duration::from_secs(5), vec![], false) } else { Phase::Dialing(Instant::now() + DIAL_TIMEOUT) };
+        let entry = self.tcp.conns.vacant_entry();
+        let id = entry.key();
+        if let Some(st) = stream.as_mut()
+            && self.poll.registry().register(st, Token(TCP_BASE + id), Interest::READABLE | Interest::WRITABLE).is_err()
+        {
+            self.sockets.remove(handle);
+            return;
+        }
+        entry.insert(Conn {
+            handle,
+            owner,
+            stream,
+            phase,
+            readable: false,
+            writable: false,
+            remote_eof: false,
+            shut_wr: false,
+            heard: Instant::now(),
+            dead: false,
+            tuple,
+        });
+        self.tcp.by_tuple.insert(tuple, id);
+        *self.tcp.open.entry(owner).or_default() += 1;
+        if !status {
+            *self.tcp.dials.entry(owner).or_default() += 1;
+            self.tcp.dialing += 1;
+        }
+        if src != owner {
+            self.routed = true; // a client's connection through the router
+        }
+        self.dev.rx.push_back(p);
+        let t = self.now();
+        self.iface.poll(t, &mut self.dev, &mut self.sockets);
+    }
+
+    /// Starts the iPhone-side connection to dst.
+    fn dial(&self, dst: SocketAddr) -> Result<TcpStream, String> {
+        use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
+        let mut to = dst;
+        if let (Some(r), IpAddr::V4(v)) = (self.settings.remote, dst.ip())
+            && v == r
+        {
+            to = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), dst.port());
+        }
+        let s = Socket::new(Domain::for_address(to), Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
+        s.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let _ = s.set_tcp_nodelay(true);
+        // A write to a socket the remote reset would raise SIGPIPE, which ends the extension: Go's
+        // runtime ignores it, a Rust library has to ask per socket.
+        #[cfg(target_vendor = "apple")]
+        let _ = s.set_nosigpipe(true);
+        // Keepalive that doesn't keep the radio awake: when the device closes first, the half-closed
+        // connection waits for the remote, and a remote that silently went away would hold it forever.
+        let _ = s.set_tcp_keepalive(
+            &TcpKeepalive::new().with_time(Duration::from_secs(600)).with_interval(Duration::from_secs(30)).with_retries(4),
+        );
+        sys::CELLULAR.control(&s, to.is_ipv6())?;
+        #[cfg(not(target_os = "ios"))]
+        if let Some(n) = std::env::var("TETHER_TEST_SNDBUF").ok().and_then(|v| v.parse().ok()) {
+            let _ = s.set_send_buffer_size(n); // tests: a remote path that takes little at a time
+        }
+        match s.connect(&to.into()) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) || e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("dial tcp {dst}: {e}")),
+        }
+        Ok(TcpStream::from_std(s.into()))
+    }
+
+    pub fn tcp_event(&mut self, id: usize, readable: bool, writable: bool, error: bool) {
+        let Some(c) = self.tcp.conns.get_mut(id) else { return };
+        if c.dead {
+            return;
+        }
+        if let Phase::Dialing(_) = c.phase {
+            if !(writable || error) {
+                return;
+            }
+            let st = c.stream.as_ref().unwrap();
+            let failed = match st.take_error() {
+                Ok(Some(e)) | Err(e) => Some(e.to_string()),
+                Ok(None) => match st.peer_addr() {
+                    Ok(_) => None,
+                    Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                        if error { Some("connection failed".into()) } else { return }
+                    }
+                    Err(e) => Some(e.to_string()),
+                },
+            };
+            match failed {
+                Some(e) => {
+                    note_dial_error(format!("dial tcp {}: {e}", c.tuple.1));
+                    self.kill(id);
+                }
+                None => {
+                    DIAG.lock().unwrap().dial_ok += 1;
+                    c.phase = Phase::Open;
+                    c.readable = true;
+                    c.writable = true;
+                    let (owner, handle) = (c.owner, c.handle);
+                    release(&mut self.tcp.dials, owner);
+                    self.tcp.dialing -= 1;
+                    self.sockets.get_mut::<tcp::Socket>(handle).pause_synack(false);
+                }
+            }
+            return;
+        }
+        if readable || error {
+            c.readable = true;
+        }
+        if writable || error {
+            c.writable = true;
+        }
+    }
+
+    /// Aborts a connection: a reset to the device, the iPhone socket closed.
+    fn kill(&mut self, id: usize) {
+        let Some(c) = self.tcp.conns.get_mut(id) else { return };
+        if c.dead {
+            return;
+        }
+        c.dead = true;
+        if let Phase::Dialing(_) = c.phase {
+            release(&mut self.tcp.dials, c.owner);
+            self.tcp.dialing -= 1;
+        }
+        c.phase = Phase::Open;
+        if let Some(mut st) = c.stream.take() {
+            let _ = self.poll.registry().deregister(&mut st);
+        }
+        self.sockets.get_mut::<tcp::Socket>(c.handle).abort();
+    }
+
+    fn remove(&mut self, id: usize) {
+        if self.tcp.conns.get(id).is_none() {
+            return;
+        }
+        if !self.tcp.conns[id].dead {
+            self.kill(id);
+        }
+        let c = self.tcp.conns.remove(id);
+        self.tcp.by_tuple.remove(&c.tuple);
+        release(&mut self.tcp.open, c.owner);
+        self.sockets.remove(c.handle);
+    }
+
+    /// Moves what each connection can between smoltcp and its iPhone socket. True when smoltcp has
+    /// something new to send.
+    pub fn pump_all(&mut self) -> bool {
+        let mut changed = false;
+        let ids: Vec<usize> = self.tcp.conns.iter().map(|(i, _)| i).collect();
+        for id in ids {
+            changed |= self.pump(id);
+        }
+        changed
+    }
+
+    fn pump(&mut self, id: usize) -> bool {
+        let c = &mut self.tcp.conns[id];
+        let sock = self.sockets.get_mut::<tcp::Socket>(c.handle);
+        if c.dead {
+            if sock.state() == State::Closed {
+                self.remove(id);
+            }
+            return false;
+        }
+        if let Phase::Status(..) = c.phase {
+            return self.pump_status(id);
+        }
+        if let Phase::Dialing(_) = c.phase {
+            // A reset from the device sends smoltcp's socket back to listening, or closes it.
+            if matches!(sock.state(), State::Closed | State::Listen) {
+                // the device gave up (a reset)
+                self.kill(id);
+                self.remove(id);
+            }
+            return false;
+        }
+        let mut changed = false;
+        let mut failed = false;
+        let st = c.stream.as_mut().unwrap();
+        // device -> remote
+        while c.writable && sock.can_recv() {
+            match sock.recv(|b| match st.write(b) {
+                Ok(n) => (n, Ok(n)),
+                Err(e) => (0, Err(e)),
+            }) {
+                Ok(Ok(n)) => {
+                    self.up += n as u64;
+                    changed = true;
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => c.writable = false,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(Err(_)) => {
+                    failed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // The device closed its side: pass it on as a half close.
+        if !c.shut_wr && !failed && sock.recv_queue() == 0 && matches!(sock.state(), State::CloseWait | State::LastAck | State::Closing | State::TimeWait) {
+            c.shut_wr = true;
+            c.heard = Instant::now();
+            let _ = st.shutdown(std::net::Shutdown::Write);
+        }
+        // remote -> device
+        while !failed && c.readable && !c.remote_eof && sock.can_send() {
+            match sock.send(|b| match st.read(b) {
+                Ok(n) => (n, Ok(n)),
+                Err(e) => (0, Err(e)),
+            }) {
+                Ok(Ok(0)) => {
+                    c.remote_eof = true;
+                    sock.close();
+                    changed = true;
+                }
+                Ok(Ok(n)) => {
+                    self.down += n as u64;
+                    c.heard = Instant::now();
+                    changed = true;
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => c.readable = false,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(Err(_)) => failed = true,
+                Err(_) => break,
+            }
+        }
+        let state = sock.state();
+        if failed {
+            self.kill(id);
+            return true;
+        }
+        if matches!(state, State::Closed | State::TimeWait | State::Listen) {
+            // A reset from the device, or both sides closed. What smoltcp acknowledged to the device
+            // and the iPhone socket hasn't taken yet moves out of smoltcp now, before a timer of
+            // its (TIME-WAIT's end) can drop it, and goes on to the socket from there.
+            let mut pending = Vec::new();
+            while sock.can_recv() {
+                if sock.recv(|b| {
+                    pending.extend_from_slice(b);
+                    (b.len(), ())
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+            let c = &mut self.tcp.conns[id];
+            c.dead = true;
+            let stream = c.stream.take();
+            let owner = c.owner;
+            match stream {
+                Some(st) if !pending.is_empty() => {
+                    let c = self.tcp.conns.remove(id);
+                    self.tcp.by_tuple.remove(&c.tuple);
+                    self.sockets.remove(c.handle);
+                    self.start_drain(owner, st, pending); // counted as the device's until it's done
+                }
+                Some(mut st) => {
+                    let _ = self.poll.registry().deregister(&mut st);
+                    self.remove_quiet(id);
+                }
+                None => self.remove_quiet(id),
+            }
+        }
+        changed
+    }
+
+    fn start_drain(&mut self, owner: IpAddr, mut stream: TcpStream, pending: Vec<u8>) {
+        let entry = self.tcp.drains.vacant_entry();
+        let did = entry.key();
+        if self.poll.registry().reregister(&mut stream, Token(DRAIN_BASE + did), Interest::WRITABLE).is_err() {
+            release(&mut self.tcp.open, owner);
+            return;
+        }
+        entry.insert(Drain { owner, stream, pending, off: 0, until: Instant::now() + DRAIN_WAIT });
+        self.drain_event(did);
+    }
+
+    /// Writes what's left of a closed connection's upload to its iPhone socket, then closes it.
+    pub fn drain_event(&mut self, did: usize) {
+        let Some(d) = self.tcp.drains.get_mut(did) else { return };
+        let mut done = false;
+        while d.off < d.pending.len() {
+            match d.stream.write(&d.pending[d.off..]) {
+                Ok(n) => {
+                    d.off += n;
+                    self.up += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if d.off >= d.pending.len() {
+            let _ = d.stream.shutdown(std::net::Shutdown::Write);
+            done = true;
+        }
+        if done {
+            self.end_drain(did);
+        }
+    }
+
+    fn end_drain(&mut self, did: usize) {
+        let mut d = self.tcp.drains.remove(did);
+        let _ = self.poll.registry().deregister(&mut d.stream);
+        release(&mut self.tcp.open, d.owner);
+    }
+
+    /// Removes a connection smoltcp has finished with, without a reset.
+    fn remove_quiet(&mut self, id: usize) {
+        let c = self.tcp.conns.remove(id);
+        self.tcp.by_tuple.remove(&c.tuple);
+        release(&mut self.tcp.open, c.owner);
+        self.sockets.remove(c.handle);
+    }
+
+    fn pump_status(&mut self, id: usize) -> bool {
+        let handle = self.tcp.conns[id].handle;
+        let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+        if sock.state() == State::Closed || sock.state() == State::TimeWait {
+            self.tcp.conns[id].dead = true;
+            self.remove_quiet(id);
+            return false;
+        }
+        let Phase::Status(_, ref mut head, ref mut sent) = self.tcp.conns[id].phase else { return false };
+        if *sent {
+            return false;
+        }
+        while sock.can_recv() {
+            let _ = sock.recv(|b| {
+                let n = b.len().min(4096 - head.len().min(4096));
+                head.extend_from_slice(&b[..n]);
+                (b.len(), ())
+            });
+        }
+        let done = head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() >= 4096 || !sock.may_recv();
+        if !done || !sock.may_send() {
+            return false;
+        }
+        *sent = true;
+        let body = crate::diag::report(self);
+        let msg = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+        let _ = sock.send_slice(msg.as_bytes());
+        sock.close();
+        true
+    }
+
+    pub fn tcp_tick(&mut self) {
+        let now = Instant::now();
+        let late: Vec<(usize, bool)> = self
+            .tcp
+            .conns
+            .iter()
+            .filter_map(|(i, c)| match c.phase {
+                Phase::Dialing(at) if now >= at => Some((i, true)),
+                Phase::Status(at, ..) if now >= at => Some((i, false)),
+                // The device closed its side and the remote has said nothing since: a request it
+                // never answered (a throttled download). Go keeps these until keepalive gives up
+                // on the remote, ten minutes on; this frees the device's slot after HALF_OPEN_WAIT.
+                Phase::Open if !c.dead && c.shut_wr && !c.remote_eof && now.duration_since(c.heard) >= HALF_OPEN_WAIT => Some((i, false)),
+                _ => None,
+            })
+            .collect();
+        for (id, dial) in late {
+            if dial {
+                note_dial_error(format!("dial tcp {}: i/o timeout", self.tcp.conns[id].tuple.1));
+            }
+            self.kill(id);
+        }
+        let late: Vec<usize> = self.tcp.drains.iter().filter(|(_, d)| now >= d.until).map(|(i, _)| i).collect();
+        for did in late {
+            self.end_drain(did);
+        }
+    }
+
+    pub fn tcp_close_owner(&mut self, owner: IpAddr) {
+        let ids: Vec<usize> = self.tcp.conns.iter().filter(|(_, c)| c.owner == owner).map(|(i, _)| i).collect();
+        for id in ids {
+            self.kill(id);
+        }
+        let ids: Vec<usize> = self.tcp.drains.iter().filter(|(_, d)| d.owner == owner).map(|(i, _)| i).collect();
+        for did in ids {
+            self.end_drain(did);
+        }
+    }
+
+    pub fn tcp_close_all(&mut self) {
+        let ids: Vec<usize> = self.tcp.conns.iter().map(|(i, _)| i).collect();
+        for id in ids {
+            self.remove(id);
+        }
+        let ids: Vec<usize> = self.tcp.drains.iter().map(|(i, _)| i).collect();
+        for did in ids {
+            self.end_drain(did);
+        }
+    }
+}
