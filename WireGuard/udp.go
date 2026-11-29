@@ -175,7 +175,7 @@ func (s *Server) send(c *cone) {
 // receive hands replies from anyone to the device, until the cone's idle time passes without the
 // device sending.
 func (s *Server) receive(c *cone) {
-	buf := make([]byte, 65535)
+	buf := datagramBuffer()
 	for {
 		c.conn.SetReadDeadline(time.Unix(0, c.last.Load()).Add(c.idle()))
 		n, from, err := c.conn.ReadFromUDPAddrPort(buf)
@@ -272,3 +272,11 @@ func (t *stackTun) inject(p []byte) {
 		v.Release()
 	}
 }
+
+// datagramBuffer is a reader's buffer for the largest datagram, on the heap (patch 0027). Made in
+// the reader itself, the compiler kept its 64 KB on the goroutine's stack, which then grew to
+// 128 KB: 23 MB for 180 UDP flows, half of what iOS lets a VPN extension have. On the heap it's
+// the 64 KB alone, and every read is the same as before, so it costs no CPU.
+//
+//go:noinline
+func datagramBuffer() []byte { return make([]byte, 65535) }

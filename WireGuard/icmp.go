@@ -321,7 +321,7 @@ func (s *Server) openPingsOn(local netip.Addr) bool {
 
 // receivePings hands each reply to the device whose request it answers, until conn fails or closes.
 func (s *Server) receivePings(conn *net.UDPConn) {
-	buf := make([]byte, 65535)
+	buf := datagramBuffer() // see udp.go
 	for {
 		n, from, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {

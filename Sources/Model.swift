@@ -357,6 +357,24 @@ final class Model: ObservableObject {
         wake()
     }
 
+    /// The VPN extension's memory and CPU, from its last sample (patch 0027): what iOS ends it on
+    /// (about 50 MB) and what it costs the battery. Nil outside VPN mode or without a sample.
+    var extensionFigures: String? {
+        guard vpnMode, let text = ExtensionChannel.readStatus(within: 120)?.diag,
+              let diag = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let process = diag["process"] as? [String: Any],
+              let now = process["footprintMB"] as? Double else { return nil }
+        let peak = (process["footprintPeakMB"] as? Double).map { ", peak \(Int($0.rounded())) MB" } ?? ""
+        var cpu = ""
+        for (key, span) in [("cpu60mPercent", "1 h"), ("cpu10mPercent", "10 min"), ("cpuAvgPercent", "avg")] {
+            if let v = diag[key] as? Double, v >= 0 {
+                cpu = "CPU " + String(format: "%.1f", v) + "% (" + span + ")"
+                break
+            }
+        }
+        return "\(Int(now.rounded())) MB\(peak) · \(cpu)"
+    }
+
     // MARK: Home networks (patch 0026)
 
     /// The Wi-Fi networks where VPN mode is armed by itself, see `ExtensionServer.Plan`. Learned

@@ -59,9 +59,10 @@ const (
 	// busy or misbehaving device can't use up what the others need. The budget is SetMemoryLimit's
 	// 192 MB, which a few devices at their caps together must stay inside.
 	//
-	// maxCones caps a device's UDP sockets, about 70 KB each with their buffers, so 18 MB at the
-	// cap. A lookup takes a port for dnsIdle, so a busy browser keeps a few dozen. Past it a new
-	// port of that device's gets nothing, and the other devices keep theirs, DNS included.
+	// maxCones caps a device's UDP sockets, about 90 KB each with their buffers and goroutines
+	// (measured, patch 0027), so 23 MB at the cap. A lookup takes a port for dnsIdle, so a busy
+	// browser keeps a few dozen. Past it a new port of that device's gets nothing, and the other
+	// devices keep theirs, DNS included.
 	maxCones = 256
 	// maxDials caps a device's TCP connections still being dialed, each up to dialTimeout. A page
 	// load asks for a hundred or so at once, and they're done within a round trip. A port scan

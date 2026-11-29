@@ -80,6 +80,11 @@ struct MainView: View {
                                 LabeledContent("Home Wi-Fi", value: model.homeNetworks.isEmpty ? "not set" : model.homeNetworks.joined(separator: ", "))
                             }
                             .accessibilityIdentifier("app.homeNetworks")
+                            if let figures = model.extensionFigures {
+                                LabeledContent("Extension", value: figures)
+                                    .monospacedDigit()
+                                    .accessibilityIdentifier("app.extensionFigures")
+                            }
                         }
                     } footer: {
                         Text(vpnFooter)
