@@ -19,6 +19,8 @@ final class ConfigPageTests: XCTestCase {
             ("GET /Tether.conf/ HTTP/1.1\r\n\r\n", .notFound, #line),
             ("HEAD / HTTP/1.1\r\n\r\n", .pageHead, #line),
             ("HEAD /Tether.conf HTTP/1.1\r\n\r\n", .configHead, #line),
+            ("GET /status.json HTTP/1.1\r\n\r\n", .status, #line),
+            ("HEAD /status.json?t=1 HTTP/1.1\r\n\r\n", .statusHead, #line),
             ("HEAD /favicon.ico HTTP/1.1\r\n\r\n", .notFound, #line),
             ("OPTIONS / HTTP/1.1\r\n\r\n", .notGet, #line),
             ("POST /Tether.conf HTTP/1.1\r\n\r\n", .notGet, #line),

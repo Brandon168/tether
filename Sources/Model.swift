@@ -209,6 +209,41 @@ final class Model: ObservableObject {
         }
     }
 
+    private let launched = Date()
+
+    /// GET /status.json on the config page's addresses, and on the hotspot's in Wi-Fi mode (patch
+    /// 0019), for a monitor on the router. Only state: no keys, no config, nothing to connect with.
+    func statusJSON(now: Date = Date()) -> Data {
+        if !vpnMode, servers.app.running { _ = servers.snapshot() } // fresh off screen too
+        let counters = Dictionary(servers.peerCounters.map { ($0.address, $0) }, uniquingKeysWith: { a, _ in a })
+        let hosts = session.listeningOn
+        let wifi = hosts.contains { !$0.hasPrefix("172.20.10.") }
+        let hotspot = hosts.contains { $0.hasPrefix("172.20.10.") }
+        let battery = self.battery
+        let total = meter.periodTotal(now: now)
+        let status = StatusReport(
+            version: BuildInfo.text, uptimeSeconds: Int(now.timeIntervalSince(launched)), generated: now,
+            battery: .init(percent: battery.level.map { Int(($0 * 100).rounded()) }, charging: battery.charging, lowPowerMode: battery.lowPower),
+            // iOS doesn't say whether a hotspot device is on Wi-Fi, USB or Bluetooth.
+            mode: wifi && hotspot ? "wifi+hotspot" : wifi ? "wifi" : hotspot ? "hotspot" : "off",
+            vpnMode: vpnMode, serving: sharing, listening: hosts, failoverSince: failoverSince,
+            devices: wireGuardPeers.map { peer in
+                .init(name: peer.name, address: peer.address, connected: wireGuardConnectedNow.contains(peer.address),
+                      lastHandshake: counters[peer.address]?.handshake,
+                      todayBytes: meter.today(peer.address, now: now), periodBytes: meter.period(peer.address, now: now))
+            },
+            data: .init(periodStart: meter.periodStart(now: now), usedBytes: total, allotmentBytes: meter.allotment,
+                        percent: meter.allotment > 0 ? Double(total * 1000 / meter.allotment) / 10 : 0),
+            batteryGuard: .init(enabled: batteryGuard.enabled, thresholdPercent: batteryGuard.threshold, holding: batteryGuard.holding))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return ((try? encoder.encode(status)) ?? Data("{}".utf8)) + Data("\n".utf8)
+    }
+
+    /// The connected devices from the last snapshot, also off screen where the sampler doesn't publish them.
+    private var wireGuardConnectedNow: Set<String> { sharing ? servers.connectedAddresses : [] }
+
     /// The allotment in GB, the way the plan says it.
     func setAllotment(gigabytes: Int) {
         meter.allotment = UInt64(max(gigabytes, 1)) * 1_000_000_000
@@ -284,10 +319,11 @@ final class Model: ObservableObject {
         servers = ServerSwitch(app: WireGuardServer(), vpn: ExtensionServer(log: Self.append), useVPN: vpn)
         sound = SoundSwitch(sound: KeepAlive(log: Self.append), off: vpn)
         session = HotspotSession(devices: WireGuardDevices(secrets: secrets), server: servers,
-                                 keepAlive: sound, page: ConfigPageServer(),
+                                 keepAlive: sound, page: ConfigPageServer(), statusPage: ConfigPageServer(),
                                  sceneActive: UIApplication.shared.applicationState != .background,
                                  hotspotAddress: { Interfaces.listenHosts(wifiMode: WiFiMode.on) }, log: Self.append)
         session.willChange = { [weak self] in self?.objectWillChange.send() }
+        session.status = { [weak self] in self?.statusJSON() ?? Data("{}".utf8) }
         #if DEBUG
         if let demo {
             self.demo = demo

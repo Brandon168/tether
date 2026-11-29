@@ -88,11 +88,18 @@ final class HotspotSession {
     /// The battery guard holds Tether stopped (patch 0018): it shares nothing, as if the hotspot
     /// were off, and the silent sound stops, so iOS may suspend Tether until it's woken again.
     var held = false
+    /// The body of /status.json, see `ConfigPage.statusPath`. `Model` sets it.
+    var status: @MainActor () -> Data = { Data("{}".utf8) }
+    /// The addresses WireGuard listens on while it runs, the config page's first.
+    var listeningOn: [String] { running ? boundHost?.components(separatedBy: ",") ?? [] : [] }
 
     private let devices: WireGuardDevices
     private let server: WireGuardServing
     private let keepAlive: KeepAliveSound
     private let page: ConfigPageServing
+    /// Serves only /status.json on the addresses after the first, where the config page isn't:
+    /// the hotspot's in Wi-Fi mode, for a device on USB or the hotspot (patch 0019).
+    private let statusPage: ConfigPageServing?
     private let hotspotAddress: () -> String?
     private let now: () -> Date
     private let log: @MainActor (String) -> Void
@@ -114,12 +121,13 @@ final class HotspotSession {
     private var lastDownload: (client: String, at: Date, response: ConfigPage.Response)?
 
     init(devices: WireGuardDevices, server: WireGuardServing, keepAlive: KeepAliveSound, page: ConfigPageServing,
-         sceneActive: Bool, hotspotAddress: @escaping () -> String?, now: @escaping () -> Date = Date.init,
+         statusPage: ConfigPageServing? = nil, sceneActive: Bool, hotspotAddress: @escaping () -> String?, now: @escaping () -> Date = Date.init,
          log: @escaping @MainActor (String) -> Void = { _ in }) {
         self.devices = devices
         self.server = server
         self.keepAlive = keepAlive
         self.page = page
+        self.statusPage = statusPage
         self.sceneActive = sceneActive
         self.hotspotAddress = hotspotAddress
         self.now = now
@@ -129,6 +137,25 @@ final class HotspotSession {
         page.respond = { [weak self] request, client in self?.pageResponse(request, from: client) ?? ConfigPage.notFound }
         page.onChange = { [weak self] in self?.showConfigPage() }
         page.onFailure = { [weak self] error in self?.pageFailed(error) }
+        statusPage?.respond = { [weak self] request, _ in
+            switch request {
+            case .status: self?.statusResponse() ?? ConfigPage.notFound
+            case .statusHead: self?.statusResponse().forHead ?? ConfigPage.notFound
+            case .notGet: ConfigPage.notGet
+            case .malformed: ConfigPage.malformed
+            default: ConfigPage.notFound
+            }
+        }
+        statusPage?.onFailure = { [weak self] error in self?.pageFailed(error) }
+    }
+
+    private func statusResponse() -> ConfigPage.Response {
+        ConfigPage.json(status())
+    }
+
+    /// The second listen address, which only the status page serves. Nil with one address.
+    private static func statusHost(_ hosts: String?) -> String? {
+        hosts.flatMap { $0.components(separatedBy: ",").dropFirst().first }
     }
 
     /// One round of the watcher in `Model`.
@@ -147,6 +174,7 @@ final class HotspotSession {
             log("hotspot address gone or changed, stopping")
             server.stop()
             page.stop()
+            statusPage?.stop()
             lastDownload = nil
             running = false
             startProblem = nil // the next hotspot gets a new try
@@ -156,6 +184,9 @@ final class HotspotSession {
         if running, !server.running, let boundHost { startWireGuard(on: boundHost) }
         // And a page that failed: the address may not have been ready for it yet.
         if running, server.running, !page.running, let boundHost { page.start(host: Interfaces.first(of: boundHost), port: ConfigPage.port) }
+        if running, server.running, let statusPage, !statusPage.running, let host = Self.statusHost(boundHost) {
+            statusPage.start(host: host, port: ConfigPage.port)
+        }
         keepAliveWhileSharing(hotspot: hotspot != nil)
         guard !running, let hotspot else { return }
         log("binding to \(hotspot)")
@@ -212,6 +243,7 @@ final class HotspotSession {
         do {
             try server.start(host: hotspot, setup: devices.setup, port: WireGuardSetup.port)
             page.start(host: Interfaces.first(of: hotspot), port: ConfigPage.port)
+            if let host = Self.statusHost(hotspot) { statusPage?.start(host: host, port: ConfigPage.port) } else { statusPage?.stop() }
             startProblem = nil
             showProblem()
             log("WireGuard on \(hotspot):\(WireGuardSetup.port), \(wireGuardPeers.count) devices")
@@ -341,7 +373,8 @@ final class HotspotSession {
     /// so two devices that download never share one. A device that never connects shows as Not
     /// connected, and can be removed like any other. A HEAD adds nothing.
     func pageResponse(_ request: ConfigPage.Request, from client: String) -> ConfigPage.Response {
-        log("config page: \(request) from \(client)")
+        // A monitor asks for the status every minute or so, which the log doesn't need.
+        if request != .status, request != .statusHead { log("config page: \(request) from \(client)") }
         let state: ConfigPage.State = !sceneActive ? .openTether : wireGuardReady == nil ? .noConfig : .ready
         let repeated = lastDownload.flatMap { $0.client == client && now().timeIntervalSince($0.at) < 60 ? $0.response : nil }
         switch request {
@@ -367,6 +400,8 @@ final class HotspotSession {
             let response = ConfigPage.config(config, fileName: WireGuardSetup.fileName(for: name))
             lastDownload = (client, now(), response)
             return response
+        case .status: return statusResponse()
+        case .statusHead: return statusResponse().forHead
         case .notFound: return ConfigPage.notFound
         case .notGet: return ConfigPage.notGet
         case .malformed: return ConfigPage.malformed

@@ -8,6 +8,8 @@ enum ConfigPage {
     /// never had it.
     static let port: UInt16 = 80
     static let configPath = "/Tether.conf"
+    /// Tether's state for a monitor on the router (patch 0019), see `Model.statusJSON`. No keys and no config.
+    static let statusPath = "/status.json"
 
     /// The address to type, without the port when it's 80.
     static func url(host: String, port: UInt16 = port) -> String {
@@ -22,7 +24,7 @@ enum ConfigPage {
     /// What a browser asks for. Only the request line counts: the headers are read and ignored.
     /// A HEAD asks for the same as a GET, without the body. Download managers send one first.
     enum Request: Equatable {
-        case page, config, pageHead, configHead, notFound, notGet, malformed
+        case page, config, pageHead, configHead, status, statusHead, notFound, notGet, malformed
 
         init(_ head: Data) {
             guard let text = String(data: head, encoding: .utf8), let end = text.range(of: "\r\n") else {
@@ -42,6 +44,7 @@ enum ConfigPage {
             switch parts[1].prefix(while: { $0 != "?" && $0 != "#" }) {
             case "/": self = head ? .pageHead : .page
             case Substring(ConfigPage.configPath): self = head ? .configHead : .config
+            case Substring(ConfigPage.statusPath): self = head ? .statusHead : .status
             default: self = .notFound
             }
         }
@@ -98,6 +101,10 @@ enum ConfigPage {
 
     private static func text(_ status: Status, _ text: String) -> Response {
         Response(status: status, contentType: "text/plain; charset=utf-8", body: Data((text + "\n").utf8))
+    }
+
+    static func json(_ body: Data) -> Response {
+        Response(status: .ok, contentType: "application/json", body: body)
     }
 
     /// The config as a file to save, not a page to show. Nothing is registered for WireGuard's
