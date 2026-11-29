@@ -302,7 +302,10 @@ final class HotspotSession {
 
     private func showConfigPage() {
         let url = running && page.listening ? boundHost.map { ConfigPage.url(host: $0) } : nil
-        if url != configPageURL { configPageURL = url }
+        if url != configPageURL {
+            log("config page: \(url ?? "not listening")")
+            configPageURL = url
+        }
         if page.listening { pageProblem = nil }
     }
 
@@ -318,6 +321,7 @@ final class HotspotSession {
     /// so two devices that download never share one. A device that never connects shows as Not
     /// connected, and can be removed like any other. A HEAD adds nothing.
     func pageResponse(_ request: ConfigPage.Request, from client: String) -> ConfigPage.Response {
+        log("config page: \(request) from \(client)")
         let state: ConfigPage.State = !sceneActive ? .openTether : wireGuardReady == nil ? .noConfig : .ready
         let repeated = lastDownload.flatMap { $0.client == client && now().timeIntervalSince($0.at) < 60 ? $0.response : nil }
         switch request {
@@ -395,7 +399,10 @@ final class HotspotSession {
         let snap = server.snapshot()
         defer { lastSample = (snap.bytesUp, snap.bytesDown, now) }
         let connected = server.connectedAddresses // from the snapshot above
-        if connected != wireGuardConnected { wireGuardConnected = connected }
+        if connected != wireGuardConnected {
+            log("WireGuard: \(connected.count) connected")
+            wireGuardConnected = connected
+        }
         claimReady(connected: connected)
         guard let last = lastSample else { return } // the first sample has nothing to compare with
         let seconds = now.timeIntervalSince(last.at)
