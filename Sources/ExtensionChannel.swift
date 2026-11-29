@@ -15,7 +15,9 @@ enum WiFiMode {
 }
 
 enum ExtensionChannel {
-    static let group = "group.com.vsvirskyi.phoneshare"
+    /// The app group both bundles share. An own-team build names its own in Info.plist (TetherAppGroup,
+    /// patch 0022); without one it's the vendor certificate's group, as before.
+    static let group = Bundle.main.object(forInfoDictionaryKey: "TetherAppGroup") as? String ?? "group.com.vsvirskyi.phoneshare"
     static let reload = "com.vsvirskyi.phoneshare.reload"
     static let sample = "com.vsvirskyi.phoneshare.sample"
 
