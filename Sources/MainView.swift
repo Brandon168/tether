@@ -98,6 +98,17 @@ struct MainView: View {
                 }
 
                 Section {
+                    DisclosureGroup("Start on the charger") {
+                        Text("In Shortcuts: Automation, then +, then Charger. Choose Is Connected and Run Immediately, then add the Start Tether action. Add Set Personal Hotspot before it for a device on USB or the hotspot.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("app.chargerHint")
+                } footer: {
+                    Text("iOS can suspend Tether after its keep-alive sound stops. Plugging in then wakes it again.")
+                }
+
+                Section {
                     Toggle("Wi-Fi mode", isOn: Binding(get: { model.wifiMode }, set: { model.setWiFiMode($0) }))
                         .accessibilityIdentifier("app.wifiMode")
                 } footer: {
