@@ -91,3 +91,19 @@ struct FailoverWatch {
         lastUpdate = nil
     }
 }
+
+/// What the failover notifications say, the same from the app and from the VPN extension, which
+/// watches by itself while the app is suspended (patch 0026). `period` is the data meter's line.
+enum FailoverNotice {
+    static func text(_ event: FailoverWatch.Event, device: (String) -> String, period: String?, now: Date) -> (title: String, body: String) {
+        switch event {
+        case let .started(name, bytes):
+            return ("The house is on your phone: \(device(name))",
+                    "Real traffic through Tether since \(now.formatted(date: .omitted, time: .shortened)), \(Format.bytes(bytes)) so far.")
+        case let .update(bytes, since):
+            return ("Still on your phone", "\(Format.bytes(bytes)) through Tether in \(Format.duration(now.timeIntervalSince(since))).\(period.map { " This period: \($0)." } ?? "")")
+        case let .ended(bytes, since):
+            return ("Back to normal", "Nothing but keepalives through Tether for \(Int(FailoverWatch.quietFor / 60)) minutes. It carried \(Format.bytes(bytes)) in \(Format.duration(now.timeIntervalSince(since))).")
+        }
+    }
+}

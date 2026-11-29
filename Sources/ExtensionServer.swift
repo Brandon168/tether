@@ -27,8 +27,19 @@ final class ExtensionServer: WireGuardServing {
         }
         running = true
         ExtensionChannel.post(ExtensionChannel.reload)
-        Task { await turnOn() }
+        Task {
+            // Sharing away from home (a hotspot on the road) is a start by hand: on until Stop.
+            if !plan.manual, !plan.homeNetworks.isEmpty, let ssid = await HomeNetwork.current(), !plan.homeNetworks.contains(ssid) {
+                startedByHand()
+            } else if !plan.manual, !plan.homeNetworks.isEmpty, host.contains("172.20.10."), await HomeNetwork.current() == nil {
+                startedByHand() // the hotspot, and no Wi-Fi at all
+            }
+            await turnOn()
+        }
     }
+
+    /// Model saves it, and sets `plan.manual`.
+    var startedByHand: () -> Void = {}
 
     /// The extension stops its server itself when the hotspot goes.
     func stop() {
@@ -58,25 +69,60 @@ final class ExtensionServer: WireGuardServing {
 
     func freeMemory() {}
 
-    /// Saves the configuration only when it's missing or off: iOS stops a running tunnel on a save.
-    /// An app update stops the extension too, so this runs at launch, and the first start after an
-    /// update can fail with an internal error, so a failed start gets one more try.
+    /// When iOS runs the extension by itself (patch 0026). `homeNetworks` empty: everywhere, as before
+    /// a home network is known. Otherwise only on those Wi-Fi networks, and off elsewhere, so it's
+    /// armed at home for the router's failover and never left running by accident on the road.
+    /// `manual`: Start was tapped away from home, for a hotspot there, so everywhere until Stop.
+    struct Plan: Equatable {
+        var homeNetworks: [String] = []
+        var manual = false
+
+        var rules: [NEOnDemandRule] {
+            if manual || homeNetworks.isEmpty {
+                let always = NEOnDemandRuleConnect()
+                always.interfaceTypeMatch = .any
+                return [always]
+            }
+            let home = NEOnDemandRuleConnect()
+            home.interfaceTypeMatch = .wiFi
+            home.ssidMatch = homeNetworks
+            let elsewhere = NEOnDemandRuleDisconnect()
+            elsewhere.interfaceTypeMatch = .any
+            return [home, elsewhere]
+        }
+
+        /// What's saved with the configuration, to tell whether it needs saving again.
+        var signature: String { manual || homeNetworks.isEmpty ? "everywhere" : "home:" + homeNetworks.sorted().joined(separator: "\n") }
+    }
+
+    var plan = Plan()
+
+    /// Saves the configuration only when it's missing, off or has other rules: iOS stops a running
+    /// tunnel on a save. An app update stops the extension too, so this runs at launch, and the
+    /// first start after an update can fail with an internal error, so a failed start gets one more
+    /// try. With home networks and no manual start, it connects now only on one of them: on-demand
+    /// decides the rest.
     func turnOn() async {
+        let plan = self.plan
         do {
             let manager = try await NETunnelProviderManager.loadAllFromPreferences().first ?? NETunnelProviderManager()
-            if manager.protocolConfiguration == nil || !manager.isEnabled || !manager.isOnDemandEnabled {
+            let saved = UserDefaults.standard.string(forKey: "vpnRules")
+            if manager.protocolConfiguration == nil || !manager.isEnabled || !manager.isOnDemandEnabled || saved != plan.signature {
                 let proto = NETunnelProviderProtocol()
                 proto.providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".tunnel"
                 proto.serverAddress = "Tether"
                 manager.protocolConfiguration = proto
                 manager.localizedDescription = "Tether"
                 manager.isEnabled = true
-                let always = NEOnDemandRuleConnect()
-                always.interfaceTypeMatch = .any
-                manager.onDemandRules = [always]
+                manager.onDemandRules = plan.rules
                 manager.isOnDemandEnabled = true
                 try await manager.saveToPreferences()
                 try await manager.loadFromPreferences()
+                UserDefaults.standard.set(plan.signature, forKey: "vpnRules")
+                log("VPN mode: on-demand \(plan.manual ? "everywhere until Stop" : plan.homeNetworks.isEmpty ? "everywhere (no home network yet)" : "on \(plan.homeNetworks.count) home network(s)")")
+            }
+            if !plan.manual, !plan.homeNetworks.isEmpty {
+                guard let ssid = await HomeNetwork.current(), plan.homeNetworks.contains(ssid) else { return }
             }
             for attempt in 1...2 {
                 switch manager.connection.status {
@@ -102,6 +148,7 @@ final class ExtensionServer: WireGuardServing {
         guard let manager = try? await NETunnelProviderManager.loadAllFromPreferences().first else { return }
         manager.isOnDemandEnabled = false
         try? await manager.saveToPreferences()
+        UserDefaults.standard.removeObject(forKey: "vpnRules") // the next turnOn saves its rules again
         manager.connection.stopVPNTunnel()
     }
 }
@@ -145,4 +192,14 @@ final class SoundSwitch: KeepAliveSound {
     var sounding: Bool { off || sound.sounding }
     func start() { if off { sound.stop() } else { sound.start() } }
     func stop() { sound.stop() }
+}
+
+/// The Wi-Fi network this iPhone is on (patch 0026), for VPN mode's home networks. Needs the Access
+/// Wi-Fi Information entitlement, and an enabled VPN configuration of this app, which VPN mode has.
+enum HomeNetwork {
+    static func current() async -> String? {
+        await withCheckedContinuation { done in
+            NEHotspotNetwork.fetchCurrent { done.resume(returning: $0?.ssid) }
+        }
+    }
 }

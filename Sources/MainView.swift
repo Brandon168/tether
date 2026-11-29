@@ -73,8 +73,16 @@ struct MainView: View {
                     Section {
                         Toggle("Keep running with a VPN", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
                             .accessibilityIdentifier("app.vpnMode")
+                        if model.vpnMode {
+                            NavigationLink {
+                                HomeNetworksView(model: model)
+                            } label: {
+                                LabeledContent("Home Wi-Fi", value: model.homeNetworks.isEmpty ? "not set" : model.homeNetworks.joined(separator: ", "))
+                            }
+                            .accessibilityIdentifier("app.homeNetworks")
+                        }
                     } footer: {
-                        Text("Runs Tether's server in a VPN extension, so it keeps sharing in the background without the silent sound, also after Tether closes. The VPN carries none of this iPhone's own traffic. Turn it off before installing a Tether update, then on again.")
+                        Text(vpnFooter)
                             .accessibilityIdentifier("app.vpnModeFooter")
                     }
                 }
@@ -143,6 +151,14 @@ struct MainView: View {
             // The data warnings and the failover alerts are notifications. iOS asks only once.
             .task { Notifier.askOnce() }
         }
+    }
+
+    private var vpnFooter: String {
+        let what = "Runs Tether's server in a VPN extension, so it keeps sharing in the background without the silent sound, also after Tether closes. The VPN carries none of this iPhone's own traffic."
+        let when = model.homeNetworks.isEmpty
+            ? " It runs everywhere until a home Wi-Fi network is set."
+            : " It runs by itself on your home Wi-Fi, ready for the router's failover, and elsewhere only after Start."
+        return what + (model.vpnMode ? when : "") + " Turn it off before installing a Tether update, then on again."
     }
 
     private var wifiModeFooter: String {
@@ -243,7 +259,7 @@ enum Direction {
 struct StatusCard: View {
     @ObservedObject var model: Model
 
-    private var tint: Color { model.sharing ? .green : .orange }
+    private var tint: Color { model.stopped ? .gray : model.sharing ? .green : .orange }
     private var sharing: Bool { model.sharing }
     /// Grows with the text size, like the title under it.
     @ScaledMetric(relativeTo: .title2) private var iconSize: CGFloat = 30
@@ -295,14 +311,18 @@ struct StatusCard: View {
                 }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(sharing ? "Sharing" : model.running ? "Tether can't share yet" : model.wifiMode ? "Join Wi-Fi or turn on Personal Hotspot" : "Turn on Personal Hotspot")
+                Text(model.stopped ? "Stopped" : sharing ? "Sharing" : model.running ? "Tether can't share yet" : model.wifiMode ? "Join Wi-Fi or turn on Personal Hotspot" : "Turn on Personal Hotspot")
                     .font(.title2.bold())
                     .accessibilityIdentifier("status.title")
-                if sharing {
+                if model.stopped {
+                    Text("Nothing runs: no sharing, no VPN, no keep-alive sound. Start shares again.")
+                        .font(.subheadline)
+                        .accessibilityIdentifier("status.headline")
+                } else if sharing {
                     Text(headline)
                         .font(.headline)
                         .accessibilityIdentifier("status.headline")
-                    Text(model.wifiMode ? "To stop, turn off Share over home Wi-Fi and Personal Hotspot." : "To stop, turn off Personal Hotspot.")
+                    Text(model.vpnMode ? "Stop turns everything off, the VPN too, until Start." : "Stop turns everything off until Start.")
                         .font(.subheadline)
                         .accessibilityIdentifier("status.stopHint")
                 } else if model.running {
@@ -325,6 +345,17 @@ struct StatusCard: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
+            // Stop and Start (patch 0026): one tap turns everything off, or back on.
+            Button {
+                if model.stopped { model.startAll() } else { model.stopAll(reason: "the main screen") }
+            } label: {
+                Label(model.stopped ? "Start" : "Stop", systemImage: model.stopped ? "play.fill" : "stop.fill")
+                    .font(.headline)
+                    .frame(maxWidth: textSize.isAccessibilitySize ? .infinity : nil)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(model.stopped ? .green : .red)
+            .accessibilityIdentifier(model.stopped ? "status.start" : "status.stop")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -352,4 +383,35 @@ struct StatusCard: View {
 
 #Preview("Main screen") {
     MainView()
+}
+
+/// VPN mode's home networks (patch 0026): where the extension runs by itself.
+struct HomeNetworksView: View {
+    @ObservedObject var model: Model
+    @State private var typed = ""
+    @State private var current: String?
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(model.homeNetworks, id: \.self) { Text($0) }
+                    .onDelete { model.removeHomeNetworks(at: $0) }
+                if let current, !model.homeNetworks.contains(current) {
+                    Button("Add \(current), this iPhone's Wi-Fi") { model.addHomeNetwork(current) }
+                        .accessibilityIdentifier("homeNetworks.addCurrent")
+                }
+            } footer: {
+                Text("On these Wi-Fi networks the VPN extension runs by itself, so the router can fail over to this iPhone with nothing to turn on. Elsewhere it runs only after Start, until Stop. Tether adds the network it shares on over home Wi-Fi.")
+            }
+            Section("Add by name") {
+                TextField("Network name", text: $typed)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { model.addHomeNetwork(typed); typed = "" }
+                    .accessibilityIdentifier("homeNetworks.name")
+            }
+        }
+        .navigationTitle("Home Wi-Fi")
+        .task { current = await model.currentNetwork() }
+    }
 }

@@ -13,6 +13,8 @@ struct StartTetherIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
         let model = Model.shared
+        let wasStopped = model.stopped
+        if wasStopped { model.startAll() } // a Stop holds until Start, this one included (patch 0026)
         let keptAlive = model.wake()
         let state = model.shortcutState()
         // The battery guard stopped the sound on purpose, which isn't Tether failing to keep running.
@@ -37,6 +39,18 @@ struct TetherStatusIntent: AppIntent {
     }
 }
 
+/// Stop Tether in Shortcuts too, the same as the Stop button (patch 0026).
+struct StopTetherShortcutIntent: AppIntent {
+    static var title: LocalizedStringResource = "Stop Tether"
+    static var description = IntentDescription("Stops everything Tether does until it's started again: sharing, the VPN extension, the keep-alive sound.")
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        Model.shared.stopAll(reason: "Shortcuts")
+        return .result(dialog: "Tether stopped.")
+    }
+}
+
 /// Ready in Shortcuts, Siri and Spotlight as soon as Tether is installed, with nothing to set up.
 struct TetherShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
@@ -46,5 +60,16 @@ struct TetherShortcuts: AppShortcutsProvider {
         AppShortcut(intent: TetherStatusIntent(),
                     phrases: ["Is \(.applicationName) sharing", "\(.applicationName) status"],
                     shortTitle: "Is Tether Sharing?", systemImageName: "link.circle")
+        AppShortcut(intent: StopTetherShortcutIntent(),
+                    phrases: ["Stop \(.applicationName)"],
+                    shortTitle: "Stop Tether", systemImageName: "stop.circle")
+    }
+
+    /// Referenced at launch, so the optimizer keeps these types and their App Intents conformances:
+    /// the open-source compiler drops what no code names, and iOS then can't run them (patch 0026).
+    static func keep() {
+        let types: [any AppIntent.Type] = [StartTetherIntent.self, TetherStatusIntent.self, StopTetherShortcutIntent.self]
+        _ = types.count
+        updateAppShortcutParameters()
     }
 }

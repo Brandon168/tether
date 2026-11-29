@@ -139,21 +139,13 @@ final class Model: ObservableObject {
     private func noteFailover(_ added: [String: UInt64], now: Date = Date()) {
         for event in failover.record(added, at: now) {
             switch event {
-            case let .started(device, bytes):
-                let name = deviceName(device)
-                Self.append("failover: real traffic through Tether, mostly \(name)")
-                Notifier.post("The house is on your phone: \(name)",
-                              "Real traffic through Tether since \(now.formatted(date: .omitted, time: .shortened)), \(Format.bytes(bytes)) so far.",
-                              id: "failover")
-            case let .update(bytes, since):
-                let period = "\(Format.bytes(meter.periodTotal(now: now))) of \(Format.bytes(meter.allotment))"
-                Notifier.post("Still on your phone", "\(Format.bytes(bytes)) through Tether in \(Format.duration(now.timeIntervalSince(since))). This period: \(period).",
-                              id: "failover")
-            case let .ended(bytes, since):
-                Self.append("failover over: \(Format.bytes(bytes))")
-                Notifier.post("Back to normal", "Nothing but keepalives through Tether for \(Int(FailoverWatch.quietFor / 60)) minutes. It carried \(Format.bytes(bytes)) in \(Format.duration(now.timeIntervalSince(since))).",
-                              id: "failover")
+            case let .started(device, _): Self.append("failover: real traffic through Tether, mostly \(deviceName(device))")
+            case let .ended(bytes, _): Self.append("failover over: \(Format.bytes(bytes))")
+            case .update: break
             }
+            let period = "\(Format.bytes(meter.periodTotal(now: now))) of \(Format.bytes(meter.allotment))"
+            let text = FailoverNotice.text(event, device: deviceName, period: period, now: now)
+            Notifier.post(text.title, text.body, id: "failover")
         }
     }
 
@@ -194,8 +186,13 @@ final class Model: ObservableObject {
         var g = batteryGuard
         let changed = g.update(level: now.level, charging: now.charging)
         if g != batteryGuard { batteryGuard = g }
-        session.held = g.holding
+        session.held = g.holding || stopped
         guard changed else { return }
+        // The battery guard holds the VPN extension too (patch 0026), which runs without the app.
+        if vpnMode, !stopped {
+            let vpn = servers.vpn
+            Task { if g.holding { await vpn.turnOff() } else { await vpn.turnOn() } }
+        }
         let percent = now.level.map { "\(Int(($0 * 100).rounded()))%" } ?? "unknown"
         if g.holding {
             Self.append("battery guard: \(percent), not charging, stopping")
@@ -312,11 +309,108 @@ final class Model: ObservableObject {
         UserDefaults.standard.set(on, forKey: "vpnMode")
         if on { try? ExtensionChannel.save(session.setup) }
         let vpn = servers.vpn
+        let stopped = stopped
         Task {
-            if on { await vpn.turnOn() } else { await vpn.turnOff() }
+            if on { await self.learnHomeNetwork() }
+            if on, !stopped { await vpn.turnOn() } else { await vpn.turnOff() }
             self.syncWithHotspot()
         }
     }
+
+    // MARK: Stop and Start (patch 0026)
+
+    /// Stop on the main screen or in Shortcuts: nothing runs until Start. Saved.
+    @Published private(set) var stopped = UserDefaults.standard.bool(forKey: "userStopped")
+
+    /// Everything off: the server and the config pages, the VPN extension with its on-demand rules
+    /// (or iOS would start it again), and the keep-alive sound (so iOS suspends Tether).
+    func stopAll(reason: String) {
+        guard !stopped else { return }
+        stopped = true
+        UserDefaults.standard.set(true, forKey: "userStopped")
+        Self.append("stopped from \(reason)")
+        session.held = true
+        syncWithHotspot()
+        setManual(false)
+        if vpnMode {
+            let vpn = servers.vpn
+            Task { await vpn.turnOff() }
+        }
+    }
+
+    /// Start: shares again as before the Stop. Away from home in VPN mode, that's a start by hand,
+    /// which keeps the extension running everywhere until the next Stop.
+    func startAll() {
+        if stopped {
+            stopped = false
+            UserDefaults.standard.set(false, forKey: "userStopped")
+            Self.append("started from the app")
+        }
+        checkBattery()
+        if vpnMode {
+            let vpn = servers.vpn
+            Task {
+                if !self.homeNetworks.isEmpty, !self.homeNetworks.contains(await HomeNetwork.current() ?? "") { self.setManual(true) }
+                await vpn.turnOn()
+            }
+        }
+        wake()
+    }
+
+    // MARK: Home networks (patch 0026)
+
+    /// The Wi-Fi networks where VPN mode is armed by itself, see `ExtensionServer.Plan`. Learned
+    /// from the network Tether shares on over home Wi-Fi, and editable. Saved.
+    @Published private(set) var homeNetworks = UserDefaults.standard.stringArray(forKey: "homeNetworks") ?? []
+    /// Started by hand away from home: on everywhere until Stop.
+    private var manualVPN = UserDefaults.standard.bool(forKey: "vpnManual")
+    private var lastLearn = Date.distantPast
+
+    func addHomeNetwork(_ name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !homeNetworks.contains(name) else { return }
+        setHomeNetworks(homeNetworks + [name])
+    }
+
+    func removeHomeNetworks(at offsets: IndexSet) {
+        setHomeNetworks(homeNetworks.enumerated().filter { !offsets.contains($0.offset) }.map(\.element))
+    }
+
+    /// The network this iPhone is on now, if it can be read.
+    func currentNetwork() async -> String? { await HomeNetwork.current() }
+
+    private func setHomeNetworks(_ list: [String]) {
+        homeNetworks = list
+        UserDefaults.standard.set(list, forKey: "homeNetworks")
+        Self.append("home networks: \(list.count)")
+        applyPlan()
+    }
+
+    private func setManual(_ on: Bool) {
+        guard on != manualVPN else { return }
+        manualVPN = on
+        UserDefaults.standard.set(on, forKey: "vpnManual")
+        if on { Self.append("VPN mode started by hand away from home: on until Stop") }
+        applyPlan()
+    }
+
+    /// The extension's on-demand rules follow the home networks and a start by hand.
+    private func applyPlan() {
+        servers.vpn.plan = .init(homeNetworks: homeNetworks, manual: manualVPN)
+        guard vpnMode, !stopped, !batteryGuard.holding else { return }
+        let vpn = servers.vpn
+        Task { await vpn.turnOn() }
+    }
+
+    /// Sharing over home Wi-Fi with a device (the router) connected means this Wi-Fi network is
+    /// home. At most once a minute, from the watcher and when VPN mode is turned on.
+    private func learnHomeNetwork(now: Date = Date()) async {
+        guard wifiMode, now.timeIntervalSince(lastLearn) >= 60 else { return }
+        lastLearn = now
+        guard let ssid = await HomeNetwork.current(), !homeNetworks.contains(ssid) else { return }
+        if sharing, !wireGuardConnectedNow.isEmpty { addHomeNetwork(ssid) } // the router is connected here
+    }
+
 
     private static let logger = Logger(subsystem: "com.vsvirskyi.phoneshare", category: "tether")
 
@@ -343,6 +437,10 @@ final class Model: ObservableObject {
                                  hotspotAddress: { Interfaces.listenHosts(wifiMode: WiFiMode.on) }, log: Self.append)
         session.willChange = { [weak self] in self?.objectWillChange.send() }
         session.status = { [weak self] in self?.statusJSON() ?? Data("{}".utf8) }
+        servers.vpn.plan = .init(homeNetworks: homeNetworks, manual: manualVPN)
+        servers.vpn.startedByHand = { [weak self] in self?.setManual(true) }
+        session.held = stopped
+        TetherShortcuts.keep()
         #if DEBUG
         if let demo {
             self.demo = demo
@@ -356,7 +454,7 @@ final class Model: ObservableObject {
         observeScene()
         if vpnMode {
             try? ExtensionChannel.save(session.setup)
-            Task { await servers.vpn.turnOn() }
+            if !stopped { Task { await servers.vpn.turnOn() } }
         }
         watcher = Task { [weak self] in
             while !Task.isCancelled {
@@ -364,6 +462,7 @@ final class Model: ObservableObject {
                 self?.session.watch()
                 self?.noteEgress()
                 if let added = self?.meterTick() { self?.noteFailover(added) }
+                if self?.sharing == true { Task { await self?.learnHomeNetwork() } }
                 // The slack lets iOS wake the app for this together with other timers.
                 let interval = KeepAlivePolicy.watchInterval(sceneActive: self?.session.sceneActive ?? false)
                 try? await Task.sleep(for: interval.every, tolerance: interval.tolerance)

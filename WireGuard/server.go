@@ -594,6 +594,7 @@ func (s *Server) apply(want map[[32]byte]netip.Addr, router netip.Addr) error {
 // Stats returns the traffic totals, which only grow, and the tunnel addresses of the devices with a
 // recent handshake, also before they sent any traffic.
 func (s *Server) Stats() Stats {
+	noteCPU()
 	egress := cellular.egressState() // outside the lock: it may read the interfaces
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -61,6 +61,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 self?.sync()
+                self?.watchFailover()
                 self?.setInfo()
             }
         }
@@ -130,6 +131,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private var previousEnd = ""
+    private var diag: String?
+    private var diagAt = Date.distantPast
+
+    /// The house moving onto Tether, noticed here too (patch 0026): in VPN mode the app is usually
+    /// suspended, and its own watch sees nothing of the extension's traffic. The same rules and
+    /// notifications as the app's, every 30 s from the timer.
+    private var failover = FailoverWatch()
+    private var lastCounters: [String: UInt64] = [:]
+
+    @MainActor
+    private func watchFailover(now: Date = Date()) {
+        guard let server, server.running else {
+            lastCounters = [:]
+            return
+        }
+        _ = server.snapshot()
+        var added: [String: UInt64] = [:]
+        var counters: [String: UInt64] = [:]
+        for peer in server.peerCounters {
+            counters[peer.address] = peer.bytes
+            let before = lastCounters[peer.address] ?? peer.bytes
+            added[peer.address] = peer.bytes >= before ? peer.bytes - before : peer.bytes // a drop is a new start
+        }
+        lastCounters = counters
+        let names = Dictionary((loaded?.serverPeers ?? []).map { ($0.address, $0.name) }, uniquingKeysWith: { a, _ in a })
+        for event in failover.record(added, at: now) {
+            let text = FailoverNotice.text(event, device: { names[$0] ?? $0 }, period: nil, now: now)
+            Notifier.post(text.title, text.body, id: "failover")
+        }
+    }
     private let startedAt = Date()
 
     /// What only Swift knows, for TetherWGDiagnostics and http://10.7.0.1/status.json.
@@ -143,6 +174,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "thermalState": state < thermal.count ? thermal[state] : "\(state)",
             "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
             "wifiMode": WiFiMode.on, "listening": boundHost ?? "", "problem": problem ?? "",
+            "failoverSince": failover.since.map { ISO8601DateFormatter().string(from: $0) } ?? "",
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8) else { return }
@@ -163,7 +195,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             status.up = totals.bytesUp
             status.down = totals.bytesDown
             status.connected = server.connectedAddresses.sorted()
-            if always { status.diag = WireGuardServer.diagnostics() }
+            // At most every 10 s: the app samples every second while on screen, and a report reads
+            // every file descriptor and stops Go's world for its memory figures (patch 0026).
+            if always {
+                if Date().timeIntervalSince(diagAt) >= 10 { diag = WireGuardServer.diagnostics(); diagAt = Date() }
+                status.diag = diag
+            }
         }
         if always || status.connected != published.connected || status.problem != published.problem {
             ExtensionChannel.write(status)

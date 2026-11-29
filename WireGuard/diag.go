@@ -84,6 +84,56 @@ func cpuSince() (total time.Duration, percent float64) {
 	return total, percent
 }
 
+func processCPU() time.Duration {
+	var u syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &u) != nil {
+		return 0
+	}
+	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+}
+
+// cpuHistory holds a sample of the process's CPU time at most once a minute, for the last hour,
+// taken by Stats (patch 0026), which Swift reads every 30 s in the extension and the app. So the
+// idle cost shows over 10 and 60 minutes without a timer of its own.
+var cpuHistory struct {
+	sync.Mutex
+	samples []cpuPoint
+}
+
+type cpuPoint struct {
+	at   time.Time
+	used time.Duration
+}
+
+func noteCPU() {
+	now := time.Now()
+	cpuHistory.Lock()
+	defer cpuHistory.Unlock()
+	if n := len(cpuHistory.samples); n > 0 && now.Sub(cpuHistory.samples[n-1].at) < time.Minute {
+		return
+	}
+	cpuHistory.samples = append(cpuHistory.samples, cpuPoint{now, processCPU()})
+	if len(cpuHistory.samples) > 61 {
+		cpuHistory.samples = cpuHistory.samples[1:]
+	}
+}
+
+// cpuOver is the CPU percent over about the last `window`, from the oldest sample inside it, or
+// -1 without one at least half the window old.
+func cpuOver(window time.Duration, used time.Duration, now time.Time) float64 {
+	cpuHistory.Lock()
+	defer cpuHistory.Unlock()
+	for _, p := range cpuHistory.samples {
+		if age := now.Sub(p.at); age <= window+30*time.Second {
+			if age < window/2 {
+				return -1
+			}
+			return round1(float64(used-p.used) / float64(age) * 100)
+		}
+	}
+	return -1
+}
+
 func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }
 
 func mb(b uint64) float64 { return round1(float64(b) / (1 << 20)) }
@@ -129,21 +179,27 @@ type report struct {
 	Dials int `json:"dials"`
 	Cones int `json:"cones"`
 	// The caps in use, the app's or the extension's.
-	Limits          map[string]int  `json:"limits"`
-	DialOK          uint64          `json:"dialOK"`
-	DialFailed      uint64          `json:"dialFailed"`
-	LastDialError   *event          `json:"lastDialError,omitempty"`
-	Ping            pingDiag        `json:"ping"`
-	ToDeviceDropped uint64          `json:"toDeviceDropped"`
-	WGSendFailed    uint64          `json:"wgSendFailed"`
-	LastWGSendError *event          `json:"lastWGSendError,omitempty"`
-	Up              uint64          `json:"up"`
-	Down            uint64          `json:"down"`
-	CPUSeconds      float64         `json:"cpuSeconds"`
-	CPUPercent      float64         `json:"cpuPercent"` // since the previous read, -1 on the first
-	Go              goDiag          `json:"go"`
-	Process         processDiag     `json:"process"`
-	Info            json.RawMessage `json:"info,omitempty"`
+	Limits          map[string]int `json:"limits"`
+	DialOK          uint64         `json:"dialOK"`
+	DialFailed      uint64         `json:"dialFailed"`
+	LastDialError   *event         `json:"lastDialError,omitempty"`
+	Ping            pingDiag       `json:"ping"`
+	ToDeviceDropped uint64         `json:"toDeviceDropped"`
+	WGSendFailed    uint64         `json:"wgSendFailed"`
+	LastWGSendError *event         `json:"lastWGSendError,omitempty"`
+	Up              uint64         `json:"up"`
+	Down            uint64         `json:"down"`
+	CPUSeconds      float64        `json:"cpuSeconds"`
+	CPUPercent      float64        `json:"cpuPercent"` // since the previous read, -1 on the first
+	// The idle cost: CPU percent of one core over the last 10 and 60 minutes, -1 until there's
+	// enough history, and since the process started.
+	CPU10m      float64         `json:"cpu10mPercent"`
+	CPU60m      float64         `json:"cpu60mPercent"`
+	CPUAvg      float64         `json:"cpuAvgPercent"`
+	UptimeHours float64         `json:"uptimeHours"`
+	Go          goDiag          `json:"go"`
+	Process     processDiag     `json:"process"`
+	Info        json.RawMessage `json:"info,omitempty"`
 }
 
 // diagnostics is the report as JSON.
@@ -177,6 +233,11 @@ func (s *Server) diagnostics() []byte {
 	r.WGSendFailed, r.LastWGSendError = diag.wgSendFailed.Load(), diag.lastWGSendError.Load()
 	used, percent := cpuSince()
 	r.CPUSeconds, r.CPUPercent = round1(used.Seconds()), percent
+	r.CPU10m, r.CPU60m = cpuOver(10*time.Minute, used, r.Now), cpuOver(time.Hour, used, r.Now)
+	if up := r.Now.Sub(processStart); up > 0 {
+		r.CPUAvg = round1(float64(used) / float64(up) * 100)
+		r.UptimeHours = float64(int64(up.Hours()*100)) / 100
+	}
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	threads, _ := runtime.ThreadCreateProfile(nil)
