@@ -27,6 +27,10 @@ enum SpeedTest {
         var ok: Int
         var error: String?
         var id: String?
+        /// For status.json (patch 0030): the HTTP status, the start (ISO 8601) and this process's CPU time.
+        var status: Int?
+        var at: String?
+        var cpuSeconds: Double?
 
         var mbps: Double { seconds > 0 ? Double(bytes) * 8 / seconds / 1e6 : 0 }
         var megabytes: Double { Double(bytes) / 1e6 }
@@ -35,6 +39,20 @@ enum SpeedTest {
             let streamsText = streams == 1 ? "1 stream" : "\(streams) streams"
             return String(format: "speedtest: %@ %@: %.1f Mbit/s, %.1f MB in %.1f s, %d/%d ok", source, streamsText, mbps, megabytes, seconds, ok, streams)
                 + (error.map { ", \($0)" } ?? "")
+        }
+
+        /// One cell of info.speedtest. cpuPercent: the process's CPU over the test, of one core.
+        var summary: [String: Any] {
+            func round(_ x: Double) -> Double { (x * 100).rounded() / 100 }
+            var cell: [String: Any] = [
+                "at": at ?? "", "streams": streams, "mbps": round(mbps), "mb": round(megabytes),
+                "seconds": round(seconds), "ok": ok, "status": status ?? 0, "error": error ?? "",
+            ]
+            if let cpuSeconds {
+                cell["cpuSeconds"] = round(cpuSeconds)
+                cell["cpuPercent"] = seconds > 0 ? round(cpuSeconds / seconds * 100) : 0
+            }
+            return cell
         }
     }
 
@@ -47,6 +65,7 @@ enum SpeedTest {
     /// One run over cellular, logged to Console as "speedtest: <source> ...".
     static func run(streams: Int, source: String) async -> Result {
         let bytes = min(total / streams, perStream)
+        let started = Date(), cpuBefore = processCPU()
         let legs = await withTaskGroup(of: Leg.self) { group in
             for _ in 0..<streams {
                 group.addTask { await Stream(bytes: bytes).run() }
@@ -60,9 +79,51 @@ enum SpeedTest {
             bytes: legs.reduce(0) { $0 + $1.bytes },
             seconds: legs.map(\.seconds).max() ?? 0,
             ok: legs.filter { $0.error == nil }.count,
-            error: legs.compactMap(\.error).first)
+            error: legs.compactMap(\.error).first,
+            status: legs.compactMap(\.status).first,
+            at: ISO8601DateFormatter().string(from: started),
+            cpuSeconds: processCPU() - cpuBefore)
         log(result.line(source))
+        save(result, source: source)
         return result
+    }
+
+    // MARK: status.json (patch 0030)
+
+    /// The latest result per stream count, one file per source in the shared folder: the app writes
+    /// iPhone's, the extension Extension's, and the extension shows both as info.speedtest.
+    private static func savedFile(_ source: String) -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: ExtensionChannel.group)?
+            .appendingPathComponent("tether-speedtest-\(source).json")
+    }
+
+    private static func saved(_ source: String) -> [String: Any]? {
+        savedFile(source).flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+
+    private static func save(_ result: Result, source: String) {
+        guard let url = savedFile(source) else { return }
+        var cells = saved(source) ?? [:]
+        cells[String(result.streams)] = result.summary
+        if let data = try? JSONSerialization.data(withJSONObject: cells, options: [.sortedKeys]) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// info.speedtest: {"iPhone": {"1": cell, "6": cell}, "Extension": {...}}, sources never run left out.
+    static var latest: [String: Any] {
+        var out: [String: Any] = [:]
+        for source in ["iPhone", "Extension"] { out[source] = saved(source) }
+        return out
+    }
+
+    /// User plus system CPU time of this process, in seconds.
+    private static func processCPU() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        func s(_ t: timeval) -> Double { Double(t.tv_sec) + Double(t.tv_usec) / 1e6 }
+        return s(usage.ru_utime) + s(usage.ru_stime)
     }
 
     // MARK: The extension's side
@@ -98,6 +159,7 @@ enum SpeedTest {
     fileprivate struct Leg {
         var bytes = 0
         var seconds: Double = 0
+        var status: Int?
         var error: String?
     }
 
@@ -110,6 +172,7 @@ enum SpeedTest {
         private var header = Data()
         private var headerDone = false
         private var expected: Int?
+        private var status: Int?
         private var body = 0
         private var finished = false
         private var done: ((Leg) -> Void)?
@@ -179,6 +242,7 @@ enum SpeedTest {
             let lines = String(decoding: header[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
             header = Data()
             let status = lines.first?.split(separator: " ").dropFirst().first.flatMap { Int($0) } ?? 0
+            self.status = status
             for line in lines.dropFirst() {
                 let parts = line.split(separator: ":", maxSplits: 1)
                 if parts.count == 2, parts[0].lowercased() == "content-length" {
@@ -194,7 +258,7 @@ enum SpeedTest {
             let seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
             connection.stateUpdateHandler = nil
             connection.cancel()
-            done?(Leg(bytes: body, seconds: seconds, error: error))
+            done?(Leg(bytes: body, seconds: seconds, status: status, error: error))
             done = nil
         }
     }

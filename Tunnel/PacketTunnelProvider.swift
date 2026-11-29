@@ -46,7 +46,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// The speed test from Settings > Debug (patch 0029), run here to compare with the app's.
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        if !SpeedTest.handle(messageData, reply: completionHandler) { completionHandler?(nil) }
+        // status.json shows the new result now rather than at the next 30 s tick (patch 0030).
+        let reply: (Data?) -> Void = { [weak self] data in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.setInfo() } }
+            completionHandler?(data)
+        }
+        if !SpeedTest.handle(messageData, reply: reply) { completionHandler?(nil) }
     }
 
     @MainActor
@@ -180,6 +185,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
             "wifiMode": WiFiMode.on, "listening": boundHost ?? "", "problem": problem ?? "",
             "failoverSince": failover.since.map { ISO8601DateFormatter().string(from: $0) } ?? "",
+            "speedtest": SpeedTest.latest,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8) else { return }
