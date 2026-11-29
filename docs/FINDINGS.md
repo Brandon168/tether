@@ -65,6 +65,49 @@ of 8), peak 41.0 to 32.4 MB, with throughput and CPU per MB unchanged (patch 002
 At ~100 Mbit/s neither core is the limit (the Rust core sits near 40% of one core); see the next
 section for what is.
 
+## Where the Rust core's CPU goes
+
+On the phone at about 90 Mbit/s, data through Tether costs the extension 37-43 ms of CPU per MB
+(about 46% of one core). The extension's own speed test, which downloads directly with no tunnel,
+costs 5-7 ms/MB (`GET http://10.7.0.1/speedtest`, patch 0034). The question was whether the core
+would become the limit at about 440 Mbit/s (a phone on 5G with Wi-Fi off and a USB uplink) and
+what to cut.
+
+Profile: the Linux A/B harness, 6 streams paced to 87 Mbit/s in total, `perf record` on the server
+(the server pinned to one core, the devices on others). Share of the server's CPU, and ms/MB at
+the harness's ~17 ms/MB:
+
+| | Share | ms/MB |
+|---|---|---|
+| Kernel UDP send to the devices (one `sendto` per packet) | 39-43% | ~7 |
+| ... of it, loopback delivery to the simulated devices (harness only) | ~15% | ~2.5 |
+| Encryption and decryption (ChaCha20-Poly1305, ring's AVX2 code) | 14% | ~2.4 |
+| Socket reads: device ACKs over WireGuard, remote TCP data | 11% | ~2 |
+| Wakeups: `epoll_wait` and scheduling | 10% | ~1.8 |
+| smoltcp (TCP state, segmenting, checksums) | 8% | ~1.4 |
+| Rest: allocation, copies, the loop itself | ~15% | ~2.5 |
+
+Kernel time is 64% of the total, the core's own code 28%, libc 7%. So encryption is not the cost:
+dropping WireGuard's encryption would save at most 14% here, and about 1 ms/MB on Apple cores.
+The cost is the per-packet network work in the kernel and the wakeups.
+
+CPU per MB falls as the rate rises, because each wakeup handles more packets:
+
+| Rate (6 streams) | 21 | 44 | 87 | 174 | 425 | 1,220 (unpaced) Mbit/s |
+|---|---|---|---|---|---|---|
+| ms/MB | 16-17 | 17-19 | 15-17 | 11-14 | 7.0-7.3 | 3.2-3.4 |
+| Server CPU, % of one core | 5 | 9-10 | 16-19 | 25-29 | 37-39 | |
+
+At 87 Mbit/s a wakeup carries about 4 packets out. From 87 to 425 Mbit/s the rate goes up 4.9x
+and the CPU 2.3x. If the phone scales the same way, the ~46% of one core at 90 Mbit/s becomes
+about one core at 440 Mbit/s, not two. That is an extrapolation; measure it on the phone itself.
+
+Batching the sends (`sendmmsg` on Linux, XNU's `sendmsg_x` on Apple, up to 64 packets per call)
+cut the send syscalls 26x (138k `sendto` to 5.3k `sendmmsg`), but the CPU per MB didn't change
+beyond the noise: 17.2 vs 17.5 ms/MB at 87 Mbit/s (5 alternating runs each), 7.3 vs 7.0 at 425
+Mbit/s. Linux's cost is per packet, not per syscall. It stays on branch `batch-send` until a phone
+A/B shows whether XNU, where a system call costs more, behaves differently.
+
 ## Main finding: with Wi-Fi associated, the modem is LTE-only
 
 With the phone on home Wi-Fi, every path tops out at about 90-100 Mbit/s: app or extension, 1 or 6
