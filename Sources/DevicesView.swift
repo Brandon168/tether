@@ -13,7 +13,7 @@ struct AddDeviceSection: View {
 
     var body: some View {
         if let ready = model.wireGuardReady {
-            let code = ReadyCode.for(ready) { model.wireGuardConfig(for: ready) }
+            let code = ReadyCode.for(ready, endpoint: model.wireGuardEndpoint) { model.wireGuardConfig(for: ready) }
             Section {
                 if let qr = code.qr {
                     Image(uiImage: qr)
@@ -55,7 +55,9 @@ struct AddDeviceSection: View {
                     Text("Scan it with WireGuard: + > Create from QR code.")
                         .accessibilityIdentifier("add.steps")
                     if let url = model.configPageURL {
-                        Text("Can't scan? Join this hotspot on the device and open \(url) in its browser.")
+                        Text(model.wifiMode
+                             ? "For a router: on a computer on this Wi-Fi network, open \(url) and download its config."
+                             : "Can't scan? Join this hotspot on the device and open \(url) in its browser.")
                             .textSelection(.enabled)
                             .accessibilityIdentifier("add.address")
                     }
@@ -64,7 +66,9 @@ struct AddDeviceSection: View {
             .alert("Open in a browser", isPresented: Binding { pageAddress != nil } set: { if !$0 { pageAddress = nil } }) {
                 Button("OK") {}
             } message: {
-                Text("Join this iPhone's hotspot on the device, then open \(pageAddress ?? "") in its browser. Keep Tether on screen.")
+                Text(model.wifiMode
+                     ? "On a device on this Wi-Fi network, open \(pageAddress ?? "") in its browser. Keep Tether on screen."
+                     : "Join this iPhone's hotspot on the device, then open \(pageAddress ?? "") in its browser. Keep Tether on screen.")
             }
         } else if let problem = model.wireGuardReadyProblem {
             Section {
@@ -166,18 +170,19 @@ struct ConnectedLabel: View {
 /// every second.
 @MainActor
 enum ReadyCode {
-    private static var made: (id: WireGuardSetup.Peer.ID, qr: UIImage?, file: URL?)?
+    private static var made: (id: WireGuardSetup.Peer.ID, endpoint: String, qr: UIImage?, file: URL?)?
 
-    static func `for`(_ ready: WireGuardSetup.Ready, config: () -> String) -> (qr: UIImage?, file: URL?) {
+    /// `endpoint` is in the config, so Wi-Fi mode coming or going makes a new code.
+    static func `for`(_ ready: WireGuardSetup.Ready, endpoint: String, config: () -> String) -> (qr: UIImage?, file: URL?) {
         // The system may clear the temporary directory, so a missing file is written again.
-        if let made, made.id == ready.id, made.file.map({ FileManager.default.fileExists(atPath: $0.path) }) ?? false {
+        if let made, made.id == ready.id, made.endpoint == endpoint, made.file.map({ FileManager.default.fileExists(atPath: $0.path) }) ?? false {
             return (made.qr, made.file)
         }
         let text = config()
         // Each device's file gets its own name, since WireGuard names the tunnel after the file and
         // won't import a second tunnel with a name it already has.
         let suffix = ready.address.split(separator: ".").last.map(String.init) ?? ""
-        let code = (id: ready.id, qr: QRCode.image(text), file: ConfigFile.write(text, named: suffix))
+        let code = (id: ready.id, endpoint: endpoint, qr: QRCode.image(text), file: ConfigFile.write(text, named: suffix))
         made = code
         return (code.qr, code.file)
     }

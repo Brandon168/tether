@@ -84,3 +84,11 @@ func interfaceWith(host netip.Addr) (int, error) {
 	}
 	return 0, fmt.Errorf("no interface has %v", host)
 }
+
+// pinSocket ties the socket fd to the interface index for all it sends, see egress.control.
+func pinSocket(fd int, ipv6 bool, index int) error {
+	if ipv6 {
+		return syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_BOUND_IF, index)
+	}
+	return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_BOUND_IF, index)
+}

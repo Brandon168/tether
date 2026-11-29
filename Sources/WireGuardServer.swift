@@ -57,6 +57,18 @@ final class WireGuardServer {
         if let message = take(error) { throw Failure(message: message) }
     }
 
+    /// Wi-Fi mode: everything the server sends for the devices leaves over cellular, or fails.
+    /// Applies from the next connection, running or not.
+    static func setCellularOnly(_ on: Bool) {
+        TetherWGSetCellularOnly(on ? 1 : 0)
+    }
+
+    /// Where Wi-Fi mode sends, from the last `snapshot()`: the cellular interface, or "none" while
+    /// it refuses everything. Nil outside Wi-Fi mode.
+    private(set) var egress: String?
+    /// How many connections Wi-Fi mode refused for want of cellular, from the last `snapshot()`.
+    private(set) var refused: UInt64 = 0
+
     /// Gives memory Go's GC has freed back to iOS, on a memory warning.
     func freeMemory() {
         if running { TetherWGFreeMemory() }
@@ -75,9 +87,12 @@ final class WireGuardServer {
         guard let json = take(TetherWGStats()), let data = json.data(using: .utf8),
               let stats = try? JSONDecoder().decode(GoStats.self, from: data) else {
             connectedAddresses = []
+            egress = nil
             return TrafficTotals()
         }
         connectedAddresses = Set(stats.connected)
+        egress = stats.egress.flatMap { $0.isEmpty ? nil : $0 }
+        refused = stats.refused ?? 0
         return TrafficTotals(bytesUp: stats.up, bytesDown: stats.down)
     }
 
@@ -91,6 +106,8 @@ final class WireGuardServer {
         let up: UInt64
         let down: UInt64
         let connected: [String]
+        let egress: String?
+        let refused: UInt64?
     }
 }
 

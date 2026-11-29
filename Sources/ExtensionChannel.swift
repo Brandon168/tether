@@ -3,6 +3,17 @@ import Foundation
 /// How the app and the VPN extension talk: files in their shared folder, with a Darwin notification
 /// to say one changed. Tunnel provider messages never got a reply in the test extension, files did.
 /// The setup file holds the keys, as the Keychain does, since the extension must start without the app.
+/// Wi-Fi mode, see cellular.go: WireGuard listens on the Wi-Fi address too, for the router on that
+/// network, and sends everything over cellular. In the shared defaults, so the VPN extension sees it.
+enum WiFiMode {
+    private static var defaults: UserDefaults { UserDefaults(suiteName: ExtensionChannel.group) ?? .standard }
+
+    static var on: Bool {
+        get { defaults.bool(forKey: "wifiMode") }
+        set { defaults.set(newValue, forKey: "wifiMode") }
+    }
+}
+
 enum ExtensionChannel {
     static let group = "group.com.vsvirskyi.phoneshare"
     static let reload = "com.vsvirskyi.phoneshare.reload"

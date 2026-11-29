@@ -156,6 +156,10 @@ type Stats struct {
 	// Connected holds the tunnel addresses with a recent handshake, so the app can say which
 	// WireGuard device is set up and working, also before it sent any traffic.
 	Connected []string `json:"connected"`
+	// Egress is where Wi-Fi mode sends: the cellular interface, or "none" while there's none and
+	// every connection is refused. Empty outside Wi-Fi mode. Refused counts what that refused.
+	Egress  string `json:"egress,omitempty"`
+	Refused uint64 `json:"refused,omitempty"`
 }
 
 type Server struct {
@@ -250,6 +254,12 @@ type arrival struct {
 
 // Start listens for WireGuard on host:port with the server's private key. Peers come from SetPeers.
 func Start(host netip.Addr, port int, privateKey [32]byte) (*Server, error) {
+	return StartOn([]netip.Addr{host}, port, privateKey)
+}
+
+// StartOn is Start on each of hosts, all on the same port: the hotspot, and in Wi-Fi mode the Wi-Fi
+// address too.
+func StartOn(hosts []netip.Addr, port int, privateKey [32]byte) (*Server, error) {
 	s := &Server{
 		peers:         map[[32]byte]netip.Addr{},
 		keys:          map[netip.Addr][32]byte{},
@@ -271,7 +281,7 @@ func Start(host netip.Addr, port int, privateKey [32]byte) (*Server, error) {
 		// and waits for the remote, so a remote that silently went away would hold it forever.
 		dial: (&net.Dialer{Timeout: dialTimeout, KeepAliveConfig: net.KeepAliveConfig{
 			Enable: true, Idle: 10 * time.Minute, Interval: 30 * time.Second, Count: 4,
-		}}).DialContext,
+		}, Control: cellular.control}).DialContext,
 		toNet:   func(a netip.AddrPort) netip.AddrPort { return a },
 		fromNet: func(a netip.AddrPort) netip.AddrPort { return a },
 		stop:    make(chan struct{}),
@@ -309,7 +319,7 @@ func Start(host netip.Addr, port int, privateKey [32]byte) (*Server, error) {
 	s.stack.SetTransportProtocolHandler(udp.ProtocolNumber, s.handleUDP)
 
 	logger := &device.Logger{Verbosef: s.notice, Errorf: device.NewLogger(device.LogLevelError, "wireguard: ").Errorf}
-	s.dev = device.NewDevice(s.tun, &hostBind{host: host}, logger)
+	s.dev = device.NewDevice(s.tun, &hostBind{hosts: hosts}, logger)
 	if err := s.dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\n", hex.EncodeToString(privateKey[:]), port)); err != nil {
 		s.dev.Close()
 		s.stack.Close()
@@ -563,9 +573,13 @@ func (s *Server) apply(want map[[32]byte]netip.Addr, router netip.Addr) error {
 // Stats returns the traffic totals, which only grow, and the tunnel addresses of the devices with a
 // recent handshake, also before they sent any traffic.
 func (s *Server) Stats() Stats {
+	egress := cellular.egressState() // outside the lock: it may read the interfaces
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Stats{Up: s.up.Load(), Down: s.down.Load(), Connected: []string{}}
+	st := Stats{Up: s.up.Load(), Down: s.down.Load(), Connected: []string{}, Egress: egress}
+	if egress != "" {
+		st.Refused = cellular.refused.Load()
+	}
 	for addr, at := range s.shaken {
 		if s.now().Sub(at) < onlineWithin {
 			st.Connected = append(st.Connected, addr.String())

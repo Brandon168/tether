@@ -75,7 +75,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     @MainActor
     private func sync() {
         guard let server else { return }
-        let hotspot = Interfaces.hotspotAddress()
+        // Wi-Fi mode: the Wi-Fi address too, and sending over cellular, see WiFiMode.
+        let wifiMode = WiFiMode.on
+        WireGuardServer.setCellularOnly(wifiMode)
+        let hotspot = Interfaces.listenHosts(wifiMode: wifiMode)
         if server.running, hotspot != boundHost {
             server.stop()
             boundHost = nil

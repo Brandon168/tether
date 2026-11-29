@@ -57,6 +57,39 @@ final class Model: ObservableObject {
     var wireGuardProblem: String? { session.wireGuardProblem }
     var sharing: Bool { session.sharing }
     var wireGuardNeedsReset: Bool { session.wireGuardNeedsReset }
+    var wireGuardEndpoint: String { session.wireGuardEndpoint }
+
+    /// Shares with the router on the Wi-Fi network this iPhone has joined, over cellular, see `WiFiMode`.
+    @Published private(set) var wifiMode = WiFiMode.on
+    /// Where Wi-Fi mode sends: the cellular interface, or "none". Nil outside it, or before it's known.
+    @Published private(set) var egress: String?
+
+    /// The next watcher round, run now, listens on the Wi-Fi address too, or no longer.
+    func setWiFiMode(_ on: Bool) {
+        guard on != wifiMode else { return }
+        WiFiMode.on = on
+        WireGuardServer.setCellularOnly(on)
+        wifiMode = on
+        ExtensionChannel.post(ExtensionChannel.reload)
+        syncWithHotspot()
+        noteEgress()
+    }
+
+    /// Logs where Wi-Fi mode's traffic leaves when that changes, and shows it.
+    private func noteEgress() {
+        var now: String?
+        if wifiMode, !vpnMode, servers.app.running {
+            _ = servers.app.snapshot() // reads egress fresh, off screen too where the sampler doesn't run
+            now = servers.app.egress
+        }
+        guard now != egress else { return }
+        if let now {
+            Self.append(now == "none"
+                ? "Wi-Fi mode: no cellular interface, refusing connections (\(servers.app.refused) so far)"
+                : "Wi-Fi mode: traffic leaves on \(now)")
+        }
+        egress = now
+    }
 
     /// When this build stops opening, from its provisioning profile. Nil without one.
     var expires: Date? = AppExpiry.installed { didSet { refreshExpiryWarning() } }
@@ -102,13 +135,14 @@ final class Model: ObservableObject {
         let secrets: SecretStore = KeychainSecrets()
         #endif
         let vpn = UserDefaults.standard.bool(forKey: "vpnMode") && ExtensionServer.available
+        WireGuardServer.setCellularOnly(WiFiMode.on)
         vpnMode = vpn
         servers = ServerSwitch(app: WireGuardServer(), vpn: ExtensionServer(log: Self.append), useVPN: vpn)
         sound = SoundSwitch(sound: KeepAlive(log: Self.append), off: vpn)
         session = HotspotSession(devices: WireGuardDevices(secrets: secrets), server: servers,
                                  keepAlive: sound, page: ConfigPageServer(),
                                  sceneActive: UIApplication.shared.applicationState != .background,
-                                 hotspotAddress: Interfaces.hotspotAddress, log: Self.append)
+                                 hotspotAddress: { Interfaces.listenHosts(wifiMode: WiFiMode.on) }, log: Self.append)
         session.willChange = { [weak self] in self?.objectWillChange.send() }
         #if DEBUG
         if let demo {
@@ -126,6 +160,7 @@ final class Model: ObservableObject {
         watcher = Task { [weak self] in
             while !Task.isCancelled {
                 self?.session.watch()
+                self?.noteEgress()
                 // The slack lets iOS wake the app for this together with other timers.
                 let interval = KeepAlivePolicy.watchInterval(sceneActive: self?.session.sceneActive ?? false)
                 try? await Task.sleep(for: interval.every, tolerance: interval.tolerance)

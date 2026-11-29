@@ -735,7 +735,7 @@ func TestReplyPacketsAreValidIPv4(t *testing.T) {
 }
 
 func TestTheBindsEndpointsAndOptions(t *testing.T) {
-	b := &hostBind{host: loopback}
+	b := &hostBind{hosts: []netip.Addr{loopback}}
 	ep, err := b.ParseEndpoint("127.0.0.1:51820")
 	if err != nil {
 		t.Fatal(err)

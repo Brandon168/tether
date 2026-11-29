@@ -14,3 +14,6 @@ func boundToInterface(netip.Addr) func(network, address string, c syscall.RawCon
 
 // boostThreads is for iOS too.
 func boostThreads() int { return 0 }
+
+// pinSocket is for iOS too. Elsewhere there's no pdp_ip interface to pin to.
+func pinSocket(int, bool, int) error { return nil }

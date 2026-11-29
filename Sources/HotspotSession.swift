@@ -71,6 +71,9 @@ final class HotspotSession {
     var wireGuardConnected: Set<String> = [] { willSet { willChange() } }
     /// The config page's address while it listens, given by the Browser button under the QR code.
     var configPageURL: String? { willSet { willChange() } }
+    /// Where the next device's config points: the first address WireGuard listens on, the Wi-Fi
+    /// one in Wi-Fi mode, see `Interfaces.listenHosts`. The hotspot's while it doesn't run.
+    var wireGuardEndpoint: String { running ? boundHost.map(Interfaces.first(of:)) ?? Hotspot.host : Hotspot.host }
     /// The hotspot is on and WireGuard runs. `running` alone is only the hotspot.
     var sharing: Bool { running && wireGuardProblem == nil }
     /// Only the on-screen sampler publishes connections and speeds, so it runs only while the app is on screen.
@@ -143,7 +146,7 @@ final class HotspotSession {
         // A WireGuard start that failed (keys locked after a restart, say) is tried again here.
         if running, !server.running, let boundHost { startWireGuard(on: boundHost) }
         // And a page that failed: the address may not have been ready for it yet.
-        if running, server.running, !page.running, let boundHost { page.start(host: boundHost, port: ConfigPage.port) }
+        if running, server.running, !page.running, let boundHost { page.start(host: Interfaces.first(of: boundHost), port: ConfigPage.port) }
         keepAliveWhileSharing(hotspot: hotspot != nil)
         guard !running, let hotspot else { return }
         log("binding to \(hotspot)")
@@ -194,7 +197,7 @@ final class HotspotSession {
         guard devices.loaded else { return } // the setup's problem shows already
         do {
             try server.start(host: hotspot, setup: devices.setup, port: WireGuardSetup.port)
-            page.start(host: hotspot, port: ConfigPage.port)
+            page.start(host: Interfaces.first(of: hotspot), port: ConfigPage.port)
             startProblem = nil
             showProblem()
             log("WireGuard on \(hotspot):\(WireGuardSetup.port), \(wireGuardPeers.count) devices")
@@ -300,11 +303,11 @@ final class HotspotSession {
     }
 
     func wireGuardConfig(for ready: WireGuardSetup.Ready) -> String {
-        devices.setup.clientConfig(for: ready)
+        devices.setup.clientConfig(for: ready, endpoint: wireGuardEndpoint)
     }
 
     private func showConfigPage() {
-        let url = running && page.listening ? boundHost.map { ConfigPage.url(host: $0) } : nil
+        let url = running && page.listening ? boundHost.map { ConfigPage.url(host: Interfaces.first(of: $0)) } : nil
         if url != configPageURL {
             log("config page: \(url ?? "not listening")")
             configPageURL = url
@@ -335,11 +338,11 @@ final class HotspotSession {
         case .configHead:
             if let repeated { return repeated.forHead }
             guard state == .ready, let ready = wireGuardReady else { return ConfigPage.page(state, status: .notFound).forHead }
-            return ConfigPage.config(devices.setup.clientConfig(for: ready), fileName: WireGuardSetup.fileName(for: "")).forHead
+            return ConfigPage.config(wireGuardConfig(for: ready), fileName: WireGuardSetup.fileName(for: "")).forHead
         case .config:
             if let repeated { return repeated }
             guard state == .ready, let ready = wireGuardReady else { return ConfigPage.page(state, status: .notFound) }
-            let config = devices.setup.clientConfig(for: ready)
+            let config = wireGuardConfig(for: ready)
             guard devices.claimReady(address: ready.address) else {
                 log("WireGuard: \(client) asked for the config, but the new device couldn't be saved")
                 return ConfigPage.page(.noConfig, status: .unavailable)
@@ -450,6 +453,32 @@ enum Interfaces {
             .filter { $0.hasPrefix("bridge") }
             .compactMap { $0.components(separatedBy: ": ").last }
             .first { $0.hasPrefix("172.20.10.") }
+    }
+
+    /// Wi-Fi mode: the iPhone's own address on the Wi-Fi network it has joined (en0). Not a
+    /// self-assigned 169.254 one, which a network that gave no address leaves.
+    static func wifiAddress(in interfaces: [String]) -> String? {
+        interfaces.lazy
+            .filter { $0.hasPrefix("en0: ") }
+            .compactMap { $0.components(separatedBy: ": ").last }
+            .first { !$0.hasPrefix("169.254.") }
+    }
+
+    /// Where WireGuard listens, separated by commas as TetherWGStart takes them: in Wi-Fi mode the
+    /// Wi-Fi address first, then the hotspot when it's on. Nil when there's neither. The first one
+    /// is the config page's and the endpoint in the next device's config.
+    static func listenHosts(in interfaces: [String], wifiMode: Bool) -> String? {
+        let hosts = [wifiMode ? wifiAddress(in: interfaces) : nil, hotspotAddress(in: interfaces)].compactMap { $0 }
+        return hosts.isEmpty ? nil : hosts.joined(separator: ",")
+    }
+
+    static func listenHosts(wifiMode: Bool) -> String? {
+        listenHosts(in: ipv4(), wifiMode: wifiMode)
+    }
+
+    /// The first of `listenHosts`.
+    static func first(of hosts: String) -> String {
+        hosts.components(separatedBy: ",").first ?? hosts
     }
 
     static func ipv4() -> [String] {

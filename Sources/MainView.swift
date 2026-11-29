@@ -72,6 +72,14 @@ struct MainView: View {
                 }
 
                 Section {
+                    Toggle("Wi-Fi mode", isOn: Binding(get: { model.wifiMode }, set: { model.setWiFiMode($0) }))
+                        .accessibilityIdentifier("app.wifiMode")
+                } footer: {
+                    Text(wifiModeFooter)
+                        .accessibilityIdentifier("app.wifiModeFooter")
+                }
+
+                Section {
                 } footer: {
                     Text(BuildInfo.text)
                         .frame(maxWidth: .infinity)
@@ -83,6 +91,19 @@ struct MainView: View {
             .navigationTitle("Tether")
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+
+    private var wifiModeFooter: String {
+        guard model.wifiMode else {
+            return "For a router on this iPhone's Wi-Fi network, as a backup internet connection over cellular. No Personal Hotspot needed."
+        }
+        let endpoint = "\(model.wireGuardEndpoint):\(WireGuardSetup.port)"
+        let cellular = switch model.egress {
+        case nil: model.vpnMode ? "" : " Cellular: not checked yet."
+        case "none"?: " No cellular data right now, so connections are refused rather than sent over Wi-Fi."
+        case let name?: " Cellular: \(name)."
+        }
+        return "WireGuard listens on \(endpoint) for the router, and everything leaves over cellular, never Wi-Fi. Give this iPhone a fixed address on the router, and add the router with the code above.\(cellular)"
     }
 }
 
@@ -184,19 +205,19 @@ struct StatusCard: View {
                 }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(sharing ? "Sharing" : model.running ? "Tether can't share yet" : "Turn on Personal Hotspot")
+                Text(sharing ? "Sharing" : model.running ? "Tether can't share yet" : model.wifiMode ? "Join Wi-Fi or turn on Personal Hotspot" : "Turn on Personal Hotspot")
                     .font(.title2.bold())
                     .accessibilityIdentifier("status.title")
                 if sharing {
                     Text(headline)
                         .font(.headline)
                         .accessibilityIdentifier("status.headline")
-                    Text("To stop, turn off Personal Hotspot.")
+                    Text(model.wifiMode ? "To stop, turn off Wi-Fi mode and Personal Hotspot." : "To stop, turn off Personal Hotspot.")
                         .font(.subheadline)
                         .accessibilityIdentifier("status.stopHint")
                 } else if model.running {
                     // The WireGuard section under the card says why, and what to do.
-                    Text("Personal Hotspot is on, but WireGuard isn't running.")
+                    Text(model.wifiMode ? "WireGuard isn't running." : "Personal Hotspot is on, but WireGuard isn't running.")
                         .font(.headline)
                         .accessibilityIdentifier("status.headline")
                 } else {

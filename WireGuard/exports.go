@@ -56,7 +56,16 @@ func TetherWGBoostThreads() C.int {
 	return C.int(boostThreads())
 }
 
-// TetherWGStart listens on host:port. Returns nil, or an error message.
+// TetherWGSetCellularOnly turns Wi-Fi mode's sending on or off: everything the server sends for
+// the devices leaves over cellular, or fails. It applies to the next dial.
+//
+//export TetherWGSetCellularOnly
+func TetherWGSetCellularOnly(on C.int) {
+	cellularOnly.Store(on != 0)
+}
+
+// TetherWGStart listens on host:port. host may list several addresses, separated by commas: the
+// hotspot's and the Wi-Fi one in Wi-Fi mode. Returns nil, or an error message.
 //
 //export TetherWGStart
 func TetherWGStart(host *C.char, port C.int, privateKey *C.uint8_t) (result *C.char) {
@@ -70,13 +79,17 @@ func TetherWGStart(host *C.char, port C.int, privateKey *C.uint8_t) (result *C.c
 		server.Close()
 		server = nil
 	}
-	addr, err := netip.ParseAddr(C.GoString(host))
-	if err != nil {
-		return cerr(err)
+	var hosts []netip.Addr
+	for _, h := range strings.Split(C.GoString(host), ",") {
+		addr, err := netip.ParseAddr(strings.TrimSpace(h))
+		if err != nil {
+			return cerr(err)
+		}
+		hosts = append(hosts, addr)
 	}
 	var key [32]byte
 	copy(key[:], unsafe.Slice((*byte)(privateKey), 32))
-	s, err := Start(addr, int(port), key)
+	s, err := StartOn(hosts, int(port), key)
 	if err != nil {
 		return cerr(err)
 	}

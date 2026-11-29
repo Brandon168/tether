@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"sync"
@@ -108,10 +109,13 @@ func (s *Server) cone(device netip.AddrPort) *cone {
 	if !owner.IsValid() || full {
 		return nil
 	}
-	conn, err := net.ListenUDP("udp4", nil)
+	// Wi-Fi mode pins the socket to cellular, see egress.control.
+	listen := net.ListenConfig{Control: cellular.control}
+	pc, err := listen.ListenPacket(context.Background(), "udp4", ":0")
 	if err != nil {
 		return nil
 	}
+	conn := pc.(*net.UDPConn)
 	c = &cone{device: device, owner: owner, conn: conn, out: make(chan outgoing, 256), done: make(chan struct{}), lock: &s.mu}
 	c.last.Store(time.Now().UnixNano())
 	c.dnsOnly.Store(true) // until handleUDP's sentTo sees a packet to another port, the first one included

@@ -153,7 +153,9 @@ struct WireGuardSetup: Codable, Equatable {
     /// What the next device imports, as a QR code or a .conf file. Only the ready device has one,
     /// since only its private key is kept. All traffic goes into the tunnel, IPv6 too, so nothing
     /// slips past Tether onto the hotspot directly.
-    func clientConfig(for ready: Ready) -> String {
+    /// `endpoint` is the hotspot's address, or the Wi-Fi one in Wi-Fi mode, where a router on that
+    /// network reaches Tether.
+    func clientConfig(for ready: Ready, endpoint: String = Hotspot.host) -> String {
         """
         [Interface]
         PrivateKey = \(ready.privateKey.base64EncodedString())
@@ -163,7 +165,7 @@ struct WireGuardSetup: Codable, Equatable {
 
         [Peer]
         PublicKey = \(serverPublicKey.base64EncodedString())
-        Endpoint = \(Hotspot.host):\(Self.port)
+        Endpoint = \(endpoint):\(Self.port)
         AllowedIPs = 0.0.0.0/0, ::/0
         PersistentKeepalive = 25
 
