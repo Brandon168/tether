@@ -1,4 +1,91 @@
-# Tether
+# Tether (fork)
+
+## About this fork
+
+This is a fork of [viktor-svirsky/tether](https://github.com/viktor-svirsky/tether) (MIT, see
+[LICENSE](LICENSE)); all credit for Tether itself goes to its author. The fork adds a VPN-extension
+mode with a smaller Rust server, sharing over home Wi-Fi as a router's backup WAN, and the pieces
+around it. Each change is its own commit on this branch, on top of upstream `bff3241`, so you can
+read, cherry-pick or drop them one by one. Upstream's README follows below.
+
+**What it adds**
+
+- **VPN mode: the server in a packet-tunnel extension** ([upstream #36](https://github.com/viktor-svirsky/tether/issues/36);
+  patches 0005, 0006, 0008-0010, 0024-0028, 0033). iOS keeps a VPN extension running, so sharing
+  survives the app being suspended or force-quit, without the silent-audio keep-alive. Settings
+  opens with a VPN / App choice; App is upstream's mode. VPN mode can be armed only on your home
+  Wi-Fi networks (on-demand rules), with Stop/Start and Start/Stop Tether shortcuts.
+- **Rust core in the extension** (rust/). A second implementation of the WireGuard server
+  (boringtun + a vendored smoltcp) behind the same C API, so the extension has no Go runtime: about
+  5-6 MB footprint under load instead of about 20 MB, and about 40% CPU instead of 65-107% at the
+  same throughput. The app keeps the Go server for App mode.
+- **Share over home Wi-Fi** ([upstream #60](https://github.com/viktor-svirsky/tether/issues/60);
+  patches 0014, 0015, 0017, 0019, 0031, 0032). WireGuard also listens on the iPhone's Wi-Fi
+  address, and everything goes out over cellular, so a router on that network can use the phone as
+  a failover WAN without Personal Hotspot. Pings through the tunnel are answered, so a router's
+  gateway monitor works; `/status.json` gives a monitor the phone's state (no keys); a notification
+  says when the house moves onto the phone, and when it's back.
+- **Charging** ([upstream #362](https://github.com/viktor-svirsky/tether/issues/362); patches 0018,
+  0020). A battery guard that stops sharing on a low battery that isn't charging, and a "When
+  Charger Is Connected" automation that starts Tether.
+- **Smaller things.** A data meter per device against your plan's allotment (0016), an encrypted
+  backup and restore of the setup (0021, 0023), each device's config file named after it (0001),
+  the config page address on the add-device card (0002), the version on the main screen (0004),
+  Console logging (0003), a Debug speed test in the app and the extension (0029, 0030), the app
+  group from Info.plist for your own team (0022).
+
+[docs/FINDINGS.md](docs/FINDINGS.md) has the benchmarks (Go vs Rust core), the test phone
+(iPhone 17, iOS 27.0.1, US Mobile on T-Mobile) and the main finding: with Wi-Fi associated, the
+modem stays on one LTE carrier (~100 Mbit/s here) instead of 290-440 Mbit/s with Wi-Fi off, which
+caps Wi-Fi mode.
+
+**Build and sign it yourself**
+
+VPN mode needs a paid Apple developer account (Network Extensions); with a free account you get
+App mode only.
+
+1. On developer.apple.com: an App ID for the app (e.g. `com.example.tether`) with Network
+   Extensions, App Groups and Access Wi-Fi Information; one for the extension
+   (`com.example.tether.tunnel`) with Network Extensions and App Groups; an app group
+   (`group.com.example.tether`) on both; a provisioning profile for each (Development, or Ad Hoc
+   with your devices).
+2. On a Mac with Xcode, Go, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and
+   [rustup](https://rustup.rs):
+
+       APP_BUNDLE_ID=com.example.tether TETHER_APP_GROUP=group.com.example.tether \
+         scripts/build-ipa.sh 1.0.0 out/
+
+   (xcodegen builds the Go server and the Rust core first; `scripts/build-rust-core.sh` adds the
+   Rust iOS targets.) Or open the generated Tether.xcodeproj, pick your team, set the same two
+   build settings and run it on your phone.
+3. Sign the unsigned IPA with your certificate and the two profiles, on macOS or Linux, with
+   [rcodesign](https://github.com/indygreg/apple-platform-rs):
+
+       SIGN_P12_PASSWORD=... scripts/sign-ipa.py out/Tether.ipa out/Tether-signed.ipa \
+         --app-profile Tether.mobileprovision --tunnel-profile TetherTunnel.mobileprovision \
+         --p12 cert.p12
+
+   Install it with Xcode (Devices and Simulators), Apple Configurator, or `ideviceinstaller`.
+   Moving from another build of Tether to yours means a different team: back up in the old app
+   (the Backup section) and restore in the new one.
+
+**Status and known bugs**
+
+- Daily use on one iPhone in VPN mode with the Rust core, as a router's backup WAN over home Wi-Fi.
+  The phone builds so far were cross-compiled from these sources on Linux; the Xcode path above is
+  new and is checked by CI on each push.
+- Rust core: in some 6-stream runs one TCP flow stalls after TLS with 0 bytes, and connections have
+  stayed open after downloads ended. Neither showed on the latest run; both stay open until retested.
+- When home Wi-Fi loses its internet, iOS once ended the extension without a stop or a crash report
+  at its "not connected to the internet" stage; on-demand restarted it about 3 minutes later.
+- With the phone on Wi-Fi, cellular is held to about 100 Mbit/s by the radio (see FINDINGS), so
+  Wi-Fi mode is slower than Personal Hotspot.
+- The battery guard works in App mode only (in VPN mode the extension keeps serving by itself); the
+  in-app speed test reads below Ookla (see FINDINGS).
+- Not offered upstream as pull requests yet; issues and pull requests here are welcome.
+
+---
+
 
 [![CI](https://github.com/viktor-svirsky/tether/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/viktor-svirsky/tether/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/viktor-svirsky/tether)](https://github.com/viktor-svirsky/tether/releases/latest)
