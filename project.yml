@@ -83,6 +83,9 @@ targets:
       - Sources/KeepAlivePolicy.swift
       - Sources/Traffic.swift
       - Sources/SpeedTest.swift
+      - Sources/FailoverWatch.swift # the failover alert (patch 0017) runs in the extension too
+      - Sources/Notifier.swift
+      - Sources/Format.swift
     # The extension links the Rust core, not the Go server: same C API, a fraction of the memory.
     dependencies:
       - framework: rust/build/TetherWGRust.xcframework
