@@ -62,6 +62,15 @@ struct MainView: View {
 
                 AddDeviceSection(model: model, first: model.wireGuardPeers.isEmpty)
 
+                if model.vpnAvailable {
+                    Section {
+                        Toggle("VPN mode", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
+                            .accessibilityIdentifier("app.vpnMode")
+                    } footer: {
+                        Text("Keeps Tether running without the silent sound, also after it closes. Routes none of this iPhone's traffic.")
+                    }
+                }
+
                 Section {
                 } footer: {
                     Text(BuildInfo.text)

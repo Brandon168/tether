@@ -255,6 +255,9 @@ final class HotspotSession {
 
     var wireGuardNeedsReset: Bool { devices.needsReset }
 
+    /// For the VPN extension, which needs it before the hotspot appears.
+    var setup: WireGuardSetup { devices.setup }
+
     /// Gives up on saved keys this version can't read: a new server key and no devices.
     func resetWireGuard() {
         lastDownload = nil
