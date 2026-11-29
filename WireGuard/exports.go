@@ -39,6 +39,15 @@ func survive(result **C.char) {
 	}
 }
 
+// TetherWGUseExtensionLimits is for a server in a VPN extension. Call it before TetherWGStart.
+//
+//export TetherWGUseExtensionLimits
+func TetherWGUseExtensionLimits() {
+	mu.Lock()
+	defer mu.Unlock()
+	useExtensionLimits()
+}
+
 // TetherWGStart listens on host:port. Returns nil, or an error message.
 //
 //export TetherWGStart

@@ -1386,6 +1386,22 @@ func TestRepliesAloneDontKeepAConeOpen(t *testing.T) {
 }
 
 // startUnclosed is setup without Close in cleanup, for a test that closes the server itself.
+// Past maxTotalConns a connection is refused, whichever device asks.
+func TestTotalConnectionCap(t *testing.T) {
+	s := &Server{conns: map[netip.Addr]int{netip.MustParseAddr("10.7.0.2"): 2, netip.MustParseAddr("10.7.0.3"): 1}}
+	if s.fullLocked() {
+		t.Error("no cap, but full")
+	}
+	s.maxTotalConns = 4
+	if s.fullLocked() {
+		t.Error("full at 3 of 4")
+	}
+	s.maxTotalConns = 3
+	if !s.fullLocked() {
+		t.Error("not full at 3 of 3")
+	}
+}
+
 func startUnclosed(t *testing.T) (*Server, *client) {
 	sPriv, sPub := keyPair(t)
 	cPriv, cPub := keyPair(t)
