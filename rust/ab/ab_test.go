@@ -316,7 +316,11 @@ func TestABFunc(t *testing.T) {
 	if err != nil {
 		t.Fatal("status dial:", err)
 	}
-	conn.Write([]byte("GET /status.json HTTP/1.1\r\nHost: 10.7.0.1\r\n\r\n"))
+	path := os.Getenv("AB_PATH") // /speedtest?streams=6 with rust-server's AB_SPEEDTEST
+	if path == "" {
+		path = "/status.json"
+	}
+	conn.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: 10.7.0.1\r\n\r\n"))
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	b, err := io.ReadAll(conn)
 	fmt.Printf("FUNC status: %d bytes err=%v\n%s\n", len(b), err, string(b[:min(len(b), 4000)]))

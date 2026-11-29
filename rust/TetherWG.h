@@ -13,4 +13,8 @@ void TetherWGFreeMemory(void);
 char* TetherWGStats(void);
 char* TetherWGDiagnostics(void);
 void TetherWGSetInfo(char* info);
+// Rust core only: GET http://10.7.0.1/speedtest?streams=N runs handler(N) on the server's thread;
+// the run's result (a JSON object) comes back through TetherWGSpeedTestDone.
+void TetherWGSetSpeedTestHandler(void (*handler)(int streams));
+void TetherWGSpeedTestDone(char* result);
 void TetherWGFree(char* p);

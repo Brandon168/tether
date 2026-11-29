@@ -23,8 +23,18 @@ enum Phase {
     /// The iPhone-side connect is under way. The SYN-ACK waits for it.
     Dialing(Instant),
     Open,
-    /// A connection to 10.7.0.1:80, answered with the diagnostics.
-    Status(Instant, Vec<u8>, bool),
+    /// A connection to 10.7.0.1:80: the request's head so far, and where its answer is. GET
+    /// /speedtest runs the extension's speed test and answers with its result (speedtest.rs);
+    /// anything else gets the diagnostics (status.json).
+    Status(Instant, Vec<u8>, Reply),
+}
+
+#[derive(PartialEq)]
+enum Reply {
+    Reading,
+    /// Waits for the speed test's result from Swift (speedtest_done).
+    Waiting,
+    Sent,
 }
 
 pub struct Conn {
@@ -68,6 +78,8 @@ pub struct Tcp {
     pub dials: HashMap<IpAddr, usize>,
     pub open: HashMap<IpAddr, usize>,
     dialing: usize,
+    /// The speed test under way: the connection that asked for it, and when.
+    speedtest: Option<(usize, Instant)>,
 }
 
 fn release(m: &mut HashMap<IpAddr, usize>, k: IpAddr) {
@@ -183,7 +195,7 @@ impl Core {
             return;
         }
         let handle = self.sockets.add(sock);
-        let phase = if status { Phase::Status(Instant::now() + Duration::from_secs(5), vec![], false) } else { Phase::Dialing(Instant::now() + DIAL_TIMEOUT) };
+        let phase = if status { Phase::Status(Instant::now() + Duration::from_secs(5), vec![], Reply::Reading) } else { Phase::Dialing(Instant::now() + DIAL_TIMEOUT) };
         let entry = self.tcp.conns.vacant_entry();
         let id = entry.key();
         if let Some(st) = stream.as_mut()
@@ -513,8 +525,8 @@ impl Core {
             self.remove_quiet(id);
             return false;
         }
-        let Phase::Status(_, ref mut head, ref mut sent) = self.tcp.conns[id].phase else { return false };
-        if *sent {
+        let Phase::Status(_, ref mut head, ref reply) = self.tcp.conns[id].phase else { return false };
+        if *reply != Reply::Reading {
             return false;
         }
         while sock.can_recv() {
@@ -528,16 +540,70 @@ impl Core {
         if !done || !sock.may_send() {
             return false;
         }
-        *sent = true;
-        let body = crate::diag::report(self);
+        let (code, body) = match crate::speedtest::query(head) {
+            Some(q) => match self.speedtest_start(id, &q) {
+                Some(answer) => answer,
+                None => return false, // answered once Swift has the result
+            },
+            None => (200, crate::diag::report(self)),
+        };
+        self.answer_status(id, code, &body);
+        true
+    }
+
+    /// Starts the extension's speed test for a GET /speedtest, or the error to answer with.
+    fn speedtest_start(&mut self, id: usize, query: &str) -> Option<(u16, String)> {
+        use crate::speedtest::{WAIT, error};
+        let c = &self.tcp.conns[id];
+        // A device's own address only, not a client behind the router.
+        if c.tuple.0.ip() != c.owner {
+            return Some(error(403, "devices only, not the clients behind them"));
+        }
+        let Some(streams) = crate::speedtest::streams(query) else {
+            return Some(error(400, "streams: 1 to 16"));
+        };
+        if let Some((_, at)) = self.tcp.speedtest
+            && at.elapsed() < WAIT
+        {
+            return Some(error(409, "a speed test is running"));
+        }
+        let Some(run) = crate::speedtest::handler() else {
+            return Some(error(503, "no speed test in this process"));
+        };
+        let now = Instant::now();
+        self.tcp.speedtest = Some((id, now));
+        self.tcp.conns[id].phase = Phase::Status(now + WAIT, vec![], Reply::Waiting);
+        run(streams as std::ffi::c_int);
+        None
+    }
+
+    /// Swift's result for the speed test under way, the answer to the connection that asked.
+    pub fn speedtest_done(&mut self, result: String) {
+        let Some((id, _)) = self.tcp.speedtest.take() else { return };
+        if self.tcp.conns.get(id).is_some_and(|c| !c.dead && matches!(c.phase, Phase::Status(_, _, Reply::Waiting))) {
+            self.answer_status(id, 200, &(result + "\n"));
+        }
+    }
+
+    fn answer_status(&mut self, id: usize, code: u16, body: &str) {
+        let c = &mut self.tcp.conns[id];
+        if let Phase::Status(_, _, ref mut reply) = c.phase {
+            *reply = Reply::Sent;
+        }
+        let reason = match code {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            409 => "Conflict",
+            _ => "Service Unavailable",
+        };
         let msg = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+        let sock = self.sockets.get_mut::<tcp::Socket>(c.handle);
         let _ = sock.send_slice(msg.as_bytes());
         sock.close();
-        true
     }
 
     pub fn tcp_tick(&mut self) {

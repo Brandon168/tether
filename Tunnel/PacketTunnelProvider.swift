@@ -56,9 +56,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if !SpeedTest.handle(messageData, reply: reply) { completionHandler?(nil) }
     }
 
+    /// The running provider, for a speed test the core starts.
+    nonisolated(unsafe) private static weak var current: PacketTunnelProvider?
+
+    /// GET http://10.7.0.1/speedtest?streams=N from a device (patch 0034): the same run as the
+    /// Debug screen's, its result the answer the core sends back. Called on the core's thread.
+    private static func remoteSpeedTest(streams: Int) {
+        Task.detached {
+            let result = await SpeedTest.run(streams: streams, source: "Extension")
+            let data = (try? JSONSerialization.data(withJSONObject: result.summary, options: [.sortedKeys])) ?? Data("{}".utf8)
+            String(decoding: data, as: UTF8.self).withCString { TetherWGSpeedTestDone(UnsafeMutablePointer(mutating: $0)) }
+            DispatchQueue.main.async { MainActor.assumeIsolated { current?.setInfo() } }
+        }
+    }
+
     @MainActor
     private func begin() {
         TetherWGUseExtensionLimits()
+        Self.current = self
+        TetherWGSetSpeedTestHandler { streams in PacketTunnelProvider.remoteSpeedTest(streams: Int(streams)) }
         noteStart()
         server = WireGuardServer()
         drop()

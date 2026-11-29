@@ -10,6 +10,7 @@ mod core;
 mod diag;
 mod icmp;
 mod net;
+mod speedtest;
 mod sys;
 mod tcp;
 mod udp;
@@ -173,6 +174,28 @@ pub unsafe extern "C" fn TetherWGSetInfo(info: *const c_char) {
     let text = unsafe { CStr::from_ptr(info) }.to_string_lossy();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         *diag::INFO.lock().unwrap() = Some(v);
+    }
+}
+
+/// Who runs the extension's speed test for GET http://10.7.0.1/speedtest?streams=N. Called on the
+/// server's thread with N, so it only starts the run; the result goes to TetherWGSpeedTestDone.
+#[unsafe(no_mangle)]
+pub extern "C" fn TetherWGSetSpeedTestHandler(handler: Option<speedtest::Handler>) {
+    *speedtest::HANDLER.lock().unwrap() = handler;
+}
+
+/// The speed test's result, a JSON object: the answer to the request that started it.
+///
+/// # Safety
+/// result is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn TetherWGSpeedTestDone(result: *const c_char) {
+    if result.is_null() {
+        return;
+    }
+    let text = unsafe { CStr::from_ptr(result) }.to_string_lossy().into_owned();
+    if let Some(s) = SERVER.lock().unwrap().as_ref() {
+        s.speedtest_done(text);
     }
 }
 

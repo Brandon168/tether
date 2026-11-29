@@ -115,6 +115,7 @@ enum Cmd {
     Stats(SyncSender<String>),
     Diag(SyncSender<String>),
     Boost(SyncSender<bool>),
+    SpeedTestDone(String),
     Stop,
 }
 
@@ -168,6 +169,11 @@ impl Server {
     }
     pub fn diagnostics(&self) -> Option<String> {
         self.ask(Cmd::Diag)
+    }
+    /// The extension's speed test result, for the device that asked (speedtest.rs).
+    pub fn speedtest_done(&self, result: String) {
+        let _ = self.tx.send(Cmd::SpeedTestDone(result));
+        let _ = self.waker.wake();
     }
     pub fn boost(&self) -> i32 {
         self.ask(Cmd::Boost).map_or(0, |b| b as i32)
@@ -460,6 +466,7 @@ impl Core {
             Cmd::Boost(r) => {
                 let _ = r.send(sys::boost_thread());
             }
+            Cmd::SpeedTestDone(result) => self.speedtest_done(result),
             Cmd::Stop => self.stopping = true,
         }
     }
