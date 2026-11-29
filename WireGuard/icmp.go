@@ -1,0 +1,355 @@
+package main
+
+import (
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"sync"
+	"syscall"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
+
+// Ping (patch 0015): a device's echo request goes out from the iPhone as a real one, and the real
+// reply comes back, so a router's gateway monitor (dpinger on OPNsense) sees whether Tether and the
+// cellular link work. Adapted from upstream's icmp.go, which this tree predates.
+//
+// iOS lets an app ping without privileges, through a datagram ICMP socket. Darwin keeps the
+// identifier the app chose and hands such a socket every echo reply, so one socket serves every
+// device: each request goes out with an identifier of its own, the reply is matched by it, and the
+// device gets its own identifier and sequence back. In Wi-Fi mode the socket is pinned to cellular
+// like the TCP and UDP sockets, and a request is dropped while there's no cellular interface. IPv4
+// only, like the UDP side. A ping to serverAddr is answered here, since nothing has that address.
+//
+// No timers: a request waits in the table until its reply, or until a later request finds it older
+// than pingWait. The socket is opened at the first request, and again at a request after iOS
+// closed it, at most once a second.
+
+const (
+	// pingWait is how long a reply is waited for. ping itself gives up on one sooner.
+	pingWait = 10 * time.Second
+	// maxPings caps a device's requests waiting for a reply. ping and dpinger send one a second or
+	// so, so only a flood reaches it, and the device's next ones are dropped until replies come.
+	maxPings = 64
+	// maxEcho is the biggest echo request, header included, that goes out.
+	maxEcho = 8192
+)
+
+// serverAddr is the server's side of the tunnel, the first address in tunnelNet. No device gets it.
+var serverAddr = netip.MustParseAddr("10.7.0.1")
+
+type echoRequest struct {
+	src, dst netip.Addr
+	m        header.ICMPv4
+}
+
+type waitingPing struct {
+	device netip.Addr // where the request came from: a device's tunnel address or a router's client
+	owner  netip.Addr // whose it is, see Server.owner
+	dst    netip.Addr
+	id     uint16 // the device's own identifier
+	at     time.Time
+}
+
+type pinger struct {
+	once  sync.Once
+	queue chan echoRequest
+	// conn, pinned and opened belong to sendPings. conn is nil until opened, and after iOS closed it.
+	conn   *net.UDPConn
+	pinned int // the interface conn is pinned to, 0 for none
+	opened time.Time
+	// dead says the receiver of conn stopped, so sendPings opens a new one.
+	dead    chan struct{}
+	readers sync.WaitGroup
+	// running is sendPings, for closePings to wait for.
+	running sync.WaitGroup
+
+	mu      sync.Mutex
+	next    uint16
+	waiting map[uint16]waitingPing // by the identifier the request went out with
+	of      map[netip.Addr]int     // requests waiting, by owner
+}
+
+// handlePing takes a device's echo request from gVisor. It runs on wireguard-go's receive
+// goroutine, so it never blocks: the request waits for sendPings, or is dropped when too many do.
+// gVisor doesn't answer these itself: in promiscuous mode the destination is a temporary address.
+func (s *Server) handlePing(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+	if pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber {
+		return false
+	}
+	v := stack.PayloadSince(pkt.TransportHeader())
+	defer v.Release()
+	m := header.ICMPv4(v.AsSlice())
+	if len(m) < header.ICMPv4MinimumSize || m.Type() != header.ICMPv4Echo {
+		return false
+	}
+	if m.Code() != 0 || len(m) > maxEcho {
+		return true
+	}
+	src, dst := netip.AddrFrom4(id.RemoteAddress.As4()), netip.AddrFrom4(id.LocalAddress.As4())
+	if dst == serverAddr {
+		s.answerPing(src, dst, m)
+		return true
+	}
+	if !forwardable(dst) {
+		return true
+	}
+	s.pings.once.Do(s.startPinging)
+	select {
+	case s.pings.queue <- echoRequest{src, dst, append(header.ICMPv4(nil), m...)}:
+	default:
+	}
+	return true
+}
+
+// answerPing replies to an echo request for serverAddr itself. Nothing leaves the iPhone.
+func (s *Server) answerPing(src, dst netip.Addr, m header.ICMPv4) {
+	packets := echoReply(dst, src, m.Ident(), m.Sequence(), m.Payload(), s.nextID())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.ownerLocked(src).IsValid() {
+		for _, p := range packets {
+			s.tun.inject(p)
+		}
+	}
+}
+
+func (s *Server) startPinging() {
+	s.pings.queue = make(chan echoRequest, 256)
+	s.pings.waiting = map[uint16]waitingPing{}
+	s.pings.of = map[netip.Addr]int{}
+	s.pings.running.Add(1)
+	go func() { defer s.pings.running.Done(); s.sendPings() }()
+}
+
+// closePings waits for sendPings, which ends with the server's context and closes the socket. For
+// Close, once the tunnel stopped delivering, so no ping starts after it.
+func (s *Server) closePings() {
+	s.pings.once.Do(func() {})
+	s.pings.running.Wait()
+}
+
+// sendPings sends the queued requests until Close, and owns the socket.
+func (s *Server) sendPings() {
+	defer func() {
+		if s.pings.conn != nil {
+			s.pings.conn.Close()
+		}
+		s.pings.readers.Wait()
+	}()
+	for {
+		select {
+		case p := <-s.pings.queue:
+			s.sendPing(p)
+		case <-s.pings.dead:
+			s.pings.conn.Close()
+			s.pings.conn, s.pings.dead = nil, nil
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Server) sendPing(p echoRequest) {
+	owner := s.owner(p.src)
+	if !owner.IsValid() {
+		return
+	}
+	// Where it leaves: nothing pinned outside Wi-Fi mode, cellular in it, or not at all.
+	index := 0
+	if cellularOnly.Load() {
+		i, ok := cellular.pick(false)
+		if !ok {
+			cellular.refused.Add(1)
+			return
+		}
+		index = i.index
+	}
+	if !s.openPings() {
+		return
+	}
+	if index != s.pings.pinned {
+		var failed error
+		if err := rawControl(s.pings.conn, func(fd int) { failed = pinSocket(fd, false, index) }); err != nil {
+			failed = err
+		}
+		if failed != nil {
+			log.Printf("tether: ping socket can't be pinned: %v", failed)
+			cellular.refused.Add(1)
+			return
+		}
+		s.pings.pinned = index
+	}
+	id, ok := s.pings.add(waitingPing{device: p.src, owner: owner, dst: p.dst, id: p.m.Ident(), at: time.Now()}, maxPings)
+	if !ok {
+		return
+	}
+	if _, err := s.pings.conn.WriteToUDPAddrPort(echoRequestBytes(id, p.m.Sequence(), p.m.Payload()), netip.AddrPortFrom(p.dst, 0)); err != nil {
+		s.pings.take(id, p.dst, time.Now())
+		return
+	}
+	s.count(true, len(p.m.Payload()))
+}
+
+// openPings opens the socket when there's none, at most once a second. False when there's none.
+func (s *Server) openPings() bool {
+	if s.pings.conn != nil {
+		return true
+	}
+	if time.Since(s.pings.opened) < time.Second {
+		return false
+	}
+	s.pings.opened = time.Now()
+	conn, err := listenPing()
+	if err != nil {
+		log.Printf("tether: ping: %v", err)
+		return false
+	}
+	dead := make(chan struct{})
+	s.pings.conn, s.pings.pinned, s.pings.dead = conn, 0, dead
+	s.pings.readers.Add(1)
+	go func() {
+		defer s.pings.readers.Done()
+		s.receivePings(conn)
+		close(dead)
+	}()
+	return true
+}
+
+// receivePings hands each reply to the device whose request it answers, until conn fails or closes.
+func (s *Server) receivePings(conn *net.UDPConn) {
+	buf := make([]byte, 65535)
+	for {
+		n, from, err := conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return
+		}
+		m := header.ICMPv4(buf[:n])
+		if len(m) < header.ICMPv4MinimumSize || m.Type() != header.ICMPv4EchoReply {
+			continue
+		}
+		w, ok := s.pings.take(m.Ident(), from.Addr().Unmap(), time.Now())
+		if !ok {
+			continue // another app's, or one that waited too long
+		}
+		s.count(false, len(m.Payload()))
+		packets := echoReply(w.dst, w.device, w.id, m.Sequence(), m.Payload(), s.nextID())
+		s.mu.Lock()
+		// A reply whose owner went since, a removed device or a router that lost the role, is dropped.
+		if !s.closed && s.ownerLocked(w.device) == w.owner {
+			for _, p := range packets {
+				s.tun.inject(p)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+// listenPing opens a datagram ICMP socket, which needs no privileges on Darwin.
+func listenPing() (*net.UDPConn, error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP)
+	if err != nil {
+		return nil, os.NewSyscallError("socket", err)
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		// IP_STRIPHDR: reads return the ICMP message without its IPv4 header, as on Linux.
+		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, 0x17, 1); err != nil {
+			syscall.Close(fd)
+			return nil, os.NewSyscallError("setsockopt", err)
+		}
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{}); err != nil {
+		syscall.Close(fd)
+		return nil, os.NewSyscallError("bind", err)
+	}
+	f := os.NewFile(uintptr(fd), "ping")
+	defer f.Close()
+	c, err := net.FilePacketConn(f)
+	if err != nil {
+		return nil, err
+	}
+	u, ok := c.(*net.UDPConn)
+	if !ok {
+		c.Close()
+		return nil, os.ErrInvalid
+	}
+	return u, nil
+}
+
+func rawControl(c *net.UDPConn, f func(fd int)) error {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return raw.Control(func(fd uintptr) { f(int(fd)) })
+}
+
+// add makes a request wait for its reply, under an identifier no other waiting one has. False
+// when its owner already has limit waiting. Requests older than pingWait are dropped first.
+func (p *pinger) add(w waitingPing, limit int) (uint16, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id, old := range p.waiting {
+		if w.at.Sub(old.at) > pingWait {
+			p.removeLocked(id, old)
+		}
+	}
+	if p.of[w.owner] >= limit {
+		return 0, false
+	}
+	for range 1 << 16 {
+		p.next++
+		if _, used := p.waiting[p.next]; !used {
+			p.waiting[p.next] = w
+			p.of[w.owner]++
+			return p.next, true
+		}
+	}
+	return 0, false
+}
+
+// take ends the wait of the request that went out as id to from. False for none, or a late one.
+func (p *pinger) take(id uint16, from netip.Addr, now time.Time) (waitingPing, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w, ok := p.waiting[id]
+	if !ok || w.dst != from {
+		return waitingPing{}, false
+	}
+	p.removeLocked(id, w)
+	return w, now.Sub(w.at) <= pingWait
+}
+
+func (p *pinger) removeLocked(id uint16, w waitingPing) {
+	delete(p.waiting, id)
+	if p.of[w.owner]--; p.of[w.owner] <= 0 {
+		delete(p.of, w.owner)
+	}
+}
+
+// echoRequestBytes is the echo request that goes out from the iPhone.
+func echoRequestBytes(id, seq uint16, data []byte) []byte {
+	m := header.ICMPv4(make([]byte, header.ICMPv4MinimumSize+len(data)))
+	m.SetType(header.ICMPv4Echo)
+	m.SetIdent(id)
+	m.SetSequence(seq)
+	copy(m.Payload(), data)
+	m.SetChecksum(header.ICMPv4Checksum(m[:header.ICMPv4MinimumSize], checksum.Checksum(data, 0)))
+	return m
+}
+
+// echoReply builds the IPv4 packets of an echo reply from src to the device at dst.
+func echoReply(src, dst netip.Addr, id, seq uint16, data []byte, ipID uint16) [][]byte {
+	m := header.ICMPv4(make([]byte, header.ICMPv4MinimumSize+len(data)))
+	m.SetType(header.ICMPv4EchoReply)
+	m.SetIdent(id)
+	m.SetSequence(seq)
+	copy(m.Payload(), data)
+	m.SetChecksum(header.ICMPv4Checksum(m[:header.ICMPv4MinimumSize], checksum.Checksum(data, 0)))
+	return ipv4Packets(header.ICMPv4ProtocolNumber, src, dst, m, ipID)
+}

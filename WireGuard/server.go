@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -226,6 +227,8 @@ type Server struct {
 	maxCones, maxDials, maxConns int
 	// For all devices together, 0 for no cap.
 	maxTotalConns int
+	// pings are the devices' echo requests waiting for their replies, see icmp.go.
+	pings pinger
 	// closed is set by Close. From then on handleTCP, track and cone let nothing new in.
 	closed bool
 	// forwarding counts the forwardTCP goroutines handleTCP let in, for Close to wait for.
@@ -291,7 +294,7 @@ func StartOn(hosts []netip.Addr, port int, privateKey [32]byte) (*Server, error)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.stack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4},
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	s.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
@@ -317,6 +320,7 @@ func StartOn(hosts []netip.Addr, port int, privateKey [32]byte) (*Server, error)
 	s.forwarder = tcp.NewForwarder(s.stack, 0, 2*maxInFlight, s.forwardTCP)
 	s.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, s.handleTCP)
 	s.stack.SetTransportProtocolHandler(udp.ProtocolNumber, s.handleUDP)
+	s.stack.SetTransportProtocolHandler(icmp.ProtocolNumber4, s.handlePing)
 
 	logger := &device.Logger{Verbosef: s.notice, Errorf: device.NewLogger(device.LogLevelError, "wireguard: ").Errorf}
 	s.dev = device.NewDevice(s.tun, &hostBind{hosts: hosts}, logger)
@@ -349,6 +353,7 @@ func (s *Server) Close() {
 	s.cancel()
 	s.dev.Close() // closes the tun too
 	s.stack.Close()
+	s.closePings()
 	// The open connections and cones close, and the connections being made stop waiting for their
 	// device. The closed stack doesn't end a handshake that starts after a pass, so the passes go
 	// on until every forwardTCP is done.

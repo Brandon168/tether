@@ -222,7 +222,16 @@ func replyPackets(src, dst netip.AddrPort, payload []byte, id uint16) [][]byte {
 	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, srcAddr, dstAddr, uint16(udpLen))
 	xsum = checksum.Checksum(payload, xsum)
 	u.SetChecksum(^u.CalculateChecksum(xsum))
+	return ipv4Packets(header.UDPProtocolNumber, src.Addr(), dst.Addr(), datagram, id)
+}
 
+// ipv4Packets wraps a transport message in IPv4, as fragments when it doesn't fit the tunnel's MTU.
+func ipv4Packets(protocol tcpip.TransportProtocolNumber, src, dst netip.Addr, datagram []byte, id uint16) [][]byte {
+	if len(datagram) > 0xffff-header.IPv4MinimumSize {
+		return nil
+	}
+	srcAddr, dstAddr := tcpip.AddrFrom4(src.As4()), tcpip.AddrFrom4(dst.As4())
+	udpLen := len(datagram)
 	// Each fragment but the last carries a multiple of 8 bytes.
 	most := (MTU - header.IPv4MinimumSize) &^ 7
 	var packets [][]byte
@@ -240,7 +249,7 @@ func replyPackets(src, dst netip.AddrPort, payload []byte, id uint16) [][]byte {
 			Flags:          flags,
 			FragmentOffset: uint16(off),
 			TTL:            64,
-			Protocol:       uint8(header.UDPProtocolNumber),
+			Protocol:       uint8(protocol),
 			SrcAddr:        srcAddr,
 			DstAddr:        dstAddr,
 		})
