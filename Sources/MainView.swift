@@ -150,6 +150,8 @@ struct MainView: View {
                 BackupSection(model: model, picking: $pickingBackup, panel: $backupPanel)
 
                 Section {
+                    NavigationLink("Debug") { DebugView() }
+                        .accessibilityIdentifier("app.debug")
                 } footer: {
                     Text(BuildInfo.text)
                         .frame(maxWidth: .infinity)

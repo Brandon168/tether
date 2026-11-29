@@ -44,6 +44,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// The speed test from Settings > Debug (patch 0029), run here to compare with the app's.
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        if !SpeedTest.handle(messageData, reply: completionHandler) { completionHandler?(nil) }
+    }
+
     @MainActor
     private func begin() {
         TetherWGUseExtensionLimits()

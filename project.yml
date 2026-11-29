@@ -71,6 +71,7 @@ targets:
       - Sources/ShortcutReply.swift
       - Sources/KeepAlivePolicy.swift
       - Sources/Traffic.swift
+      - Sources/SpeedTest.swift
     dependencies:
       - framework: WireGuard/build/TetherWG.xcframework
         embed: false
