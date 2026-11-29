@@ -56,23 +56,17 @@ struct MainView: View {
                     }
                 }
 
-                // How it shares: the two switches that change what Tether does, before the devices
-                // that use it. Home Wi-Fi decides where WireGuard listens and where traffic leaves;
-                // background VPN only decides what keeps Tether running.
-                Section {
-                    Toggle("Share over home Wi-Fi", isOn: Binding(get: { model.wifiMode }, set: { model.setWiFiMode($0) }))
-                        .accessibilityIdentifier("app.wifiMode")
-                } header: {
-                    Text("How it shares")
-                } footer: {
-                    Text(wifiModeFooter)
-                        .accessibilityIdentifier("app.wifiModeFooter")
-                }
-
+                // What keeps Tether running, first: the rest of the screen follows from it. VPN runs
+                // the server in the extension; App keeps the app itself awake with the silent sound.
                 if model.vpnAvailable {
                     Section {
-                        Toggle("Keep running with a VPN", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
-                            .accessibilityIdentifier("app.vpnMode")
+                        Picker("Keep running with", selection: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) })) {
+                            Text("VPN").tag(true)
+                            Text("App").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .accessibilityIdentifier("app.vpnMode")
                         if model.vpnMode {
                             NavigationLink {
                                 HomeNetworksView(model: model)
@@ -86,10 +80,21 @@ struct MainView: View {
                                     .accessibilityIdentifier("app.extensionFigures")
                             }
                         }
+                    } header: {
+                        Text("Keep running with")
                     } footer: {
-                        Text(vpnFooter)
+                        Text(model.vpnMode ? vpnFooter : appFooter)
                             .accessibilityIdentifier("app.vpnModeFooter")
                     }
+                }
+
+                // Home Wi-Fi decides where WireGuard listens and where traffic leaves.
+                Section {
+                    Toggle("Share over home Wi-Fi", isOn: Binding(get: { model.wifiMode }, set: { model.setWiFiMode($0) }))
+                        .accessibilityIdentifier("app.wifiMode")
+                } footer: {
+                    Text(wifiModeFooter)
+                        .accessibilityIdentifier("app.wifiModeFooter")
                 }
 
                 if !model.wireGuardPeers.isEmpty {
@@ -125,18 +130,21 @@ struct MainView: View {
                 } header: {
                     Text("Battery and automation")
                 } footer: {
-                    Text("When not charging and under the threshold, Tether stops sharing and its keep-alive sound, and notifies. It shares again on the charger or \(BatteryGuard.margin) points over the threshold.")
+                    Text("When not charging and under the threshold, Tether stops sharing\(model.vpnMode ? "" : " and its keep-alive sound") and notifies. It shares again on the charger or \(BatteryGuard.margin) points over the threshold.")
                 }
 
-                Section {
-                    DisclosureGroup("Start on the charger") {
-                        Text("In Shortcuts: Automation, then +, then Charger. Choose Is Connected and Run Immediately, then add the Start Tether action. Add Set Personal Hotspot before it for a device on USB or the hotspot.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                // Only the app needs waking: the VPN extension keeps running by itself.
+                if !model.vpnMode {
+                    Section {
+                        DisclosureGroup("Start on the charger") {
+                            Text("In Shortcuts: Automation, then +, then Charger. Choose Is Connected and Run Immediately, then add the Start Tether action. Add Set Personal Hotspot before it for a device on USB or the hotspot.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityIdentifier("app.chargerHint")
+                    } footer: {
+                        Text("iOS can suspend Tether after its keep-alive sound stops. Plugging in then wakes it again.")
                     }
-                    .accessibilityIdentifier("app.chargerHint")
-                } footer: {
-                    Text("iOS can suspend Tether after its keep-alive sound stops. Plugging in then wakes it again.")
                 }
 
                 BackupSection(model: model, picking: $pickingBackup, panel: $backupPanel)
@@ -159,24 +167,16 @@ struct MainView: View {
     }
 
     private var vpnFooter: String {
-        let what = "Runs Tether's server in a VPN extension, so it keeps sharing in the background without the silent sound, also after Tether closes. The VPN carries none of this iPhone's own traffic."
-        let when = model.homeNetworks.isEmpty
-            ? " It runs everywhere until a home Wi-Fi network is set."
-            : " It runs by itself on your home Wi-Fi, ready for the router's failover, and elsewhere only after Start."
-        return what + (model.vpnMode ? when : "") + " Turn it off before installing a Tether update, then on again."
+        let when = model.homeNetworks.isEmpty ? "Runs everywhere until home Wi-Fi is set." : "Runs by itself on home Wi-Fi, elsewhere after Start."
+        return when + " Switch to App before updating Tether."
     }
 
+    private let appFooter = "Keeps running with a silent sound while sharing."
+
     private var wifiModeFooter: String {
-        guard model.wifiMode else {
-            return "Off: devices join this iPhone's Personal Hotspot. On: a router on the same Wi-Fi network as this iPhone connects to it, and its traffic leaves over cellular, as a backup internet connection. No Personal Hotspot needed."
-        }
-        let endpoint = "\(model.wireGuardEndpoint):\(WireGuardSetup.port)"
-        let cellular = switch model.egress {
-        case nil: model.vpnMode ? "" : " Cellular: not checked yet."
-        case "none"?: " No cellular data right now, so connections are refused rather than sent over Wi-Fi."
-        case let name?: " Cellular: \(name)."
-        }
-        return "WireGuard listens on \(endpoint) for the router, and everything leaves over cellular, never Wi-Fi. Give this iPhone a fixed address on the router, and add the router under Devices below.\(cellular)"
+        guard model.wifiMode else { return "On: a router on this Wi-Fi uses this iPhone as backup internet, over cellular." }
+        let noData = model.egress == "none" ? " No cellular data now: connections are refused." : ""
+        return "Router endpoint \(model.wireGuardEndpoint):\(WireGuardSetup.port); traffic leaves over cellular only.\(noData)"
     }
 }
 
