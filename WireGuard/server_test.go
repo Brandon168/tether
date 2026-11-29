@@ -238,6 +238,10 @@ func TestTCPGoesThroughTheTunnel(t *testing.T) {
 	if len(st.Connected) != 1 || st.Connected[0] != "10.7.0.2" {
 		t.Fatalf("connected %v, want the device's tunnel address", st.Connected)
 	}
+	// WireGuard's own counters, overhead included, for the app's per-device data meter.
+	if len(st.Peers) != 1 || st.Peers[0].Address != "10.7.0.2" || st.Peers[0].Tx < 100_000 || st.Peers[0].Rx == 0 || st.Peers[0].Handshake == 0 {
+		t.Fatalf("peers %+v, want the device with its bytes and handshake", st.Peers)
+	}
 }
 
 func TestUDPGoesThroughTheTunnel(t *testing.T) {

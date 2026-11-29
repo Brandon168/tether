@@ -161,6 +161,19 @@ type Stats struct {
 	// every connection is refused. Empty outside Wi-Fi mode. Refused counts what that refused.
 	Egress  string `json:"egress,omitempty"`
 	Refused uint64 `json:"refused,omitempty"`
+	// Peers are each device's WireGuard byte counters and last handshake (patch 0016), for the
+	// app's data meter and status page. A router's clients count as the router.
+	Peers []PeerStat `json:"peers"`
+}
+
+// PeerStat is one device's counters from wireguard-go: bytes received from it and sent to it,
+// WireGuard's overhead included. They start from zero with the server, and with a device's peer
+// when SetPeers makes it again, so the app treats a drop as a new start.
+type PeerStat struct {
+	Address   string `json:"address"`
+	Rx        uint64 `json:"rx"`
+	Tx        uint64 `json:"tx"`
+	Handshake int64  `json:"handshake,omitempty"` // Unix seconds, 0 before the first
 }
 
 type Server struct {
@@ -213,6 +226,7 @@ type Server struct {
 	refused      netip.Addr
 	refusedAt    time.Time
 	shaken       map[netip.Addr]time.Time              // tunnel address -> when its last handshake was
+	bytes        map[netip.Addr][2]uint64              // tunnel address -> rx, tx, from the same read
 	flows        map[netip.Addr]map[io.Closer]struct{} // open connections, to close a removed device's
 	cones        map[netip.AddrPort]*cone              // UDP, by device port, see udp.go
 	conesOf      map[netip.Addr]int                    // how many cones each device has
@@ -590,6 +604,14 @@ func (s *Server) Stats() Stats {
 			st.Connected = append(st.Connected, addr.String())
 		}
 	}
+	st.Peers = []PeerStat{}
+	for addr, b := range s.bytes {
+		p := PeerStat{Address: addr.String(), Rx: b[0], Tx: b[1]}
+		if at, ok := s.shaken[addr]; ok {
+			p.Handshake = at.Unix()
+		}
+		st.Peers = append(st.Peers, p)
+	}
 	return st
 }
 
@@ -625,6 +647,7 @@ func (s *Server) readHandshakes() {
 		return
 	}
 	handshakes := map[[32]byte]time.Time{}
+	counts := map[[32]byte][2]uint64{}
 	var key [32]byte
 	sc := bufio.NewScanner(strings.NewReader(status))
 	for sc.Scan() {
@@ -638,17 +661,32 @@ func (s *Server) readHandshakes() {
 			if sec, err := strconv.ParseInt(v, 10, 64); err == nil && sec > 0 {
 				handshakes[key] = time.Unix(sec, 0)
 			}
+		case "rx_bytes", "tx_bytes":
+			if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+				c := counts[key]
+				if k == "rx_bytes" {
+					c[0] = n
+				} else {
+					c[1] = n
+				}
+				counts[key] = c
+			}
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	shaken := map[netip.Addr]time.Time{}
+	bytes := map[netip.Addr][2]uint64{}
 	for key, addr := range s.peers {
 		if at, ok := handshakes[key]; ok {
 			shaken[addr] = at
 		}
+		if c, ok := counts[key]; ok {
+			bytes[addr] = c
+		}
 	}
 	s.shaken = shaken
+	s.bytes = bytes
 }
 
 // forwardable says whether a device may reach dst through the iPhone. The iPhone's own loopback,

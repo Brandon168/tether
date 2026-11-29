@@ -21,3 +21,11 @@ struct CarriedTotals {
         TrafficTotals(bytesUp: carried.bytesUp + current.bytesUp, bytesDown: carried.bytesDown + current.bytesDown)
     }
 }
+
+/// One device's WireGuard byte counter, received and sent together, and its last handshake, from
+/// the server's last snapshot (patch 0016). It starts from zero with the server, see `DataMeter`.
+struct PeerCounter: Equatable {
+    var address: String
+    var bytes: UInt64
+    var handshake: Date?
+}

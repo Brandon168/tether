@@ -122,6 +122,7 @@ final class ServerSwitch: WireGuardServing {
 
     var running: Bool { server.running }
     var connectedAddresses: Set<String> { server.connectedAddresses }
+    var peerCounters: [PeerCounter] { server.peerCounters }
     func start(host: String, setup: WireGuardSetup, port: UInt16) throws { try server.start(host: host, setup: setup, port: port) }
     func stop() { server.stop() }
     func setPeers(_ setup: WireGuardSetup) throws { try server.setPeers(setup) }

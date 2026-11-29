@@ -62,6 +62,8 @@ struct MainView: View {
 
                 AddDeviceSection(model: model, first: model.wireGuardPeers.isEmpty)
 
+                DataSection(model: model)
+
                 if model.vpnAvailable {
                     Section {
                         Toggle("VPN mode", isOn: Binding(get: { model.vpnMode }, set: { model.setVPNMode($0) }))
@@ -90,6 +92,8 @@ struct MainView: View {
             // because the screens pushed from here use it for their back button.
             .navigationTitle("Tether")
             .toolbar(.hidden, for: .navigationBar)
+            // The data warnings and the failover alerts are notifications. iOS asks only once.
+            .task { Notifier.askOnce() }
         }
     }
 
@@ -104,6 +108,44 @@ struct MainView: View {
         case let name?: " Cellular: \(name)."
         }
         return "WireGuard listens on \(endpoint) for the router, and everything leaves over cellular, never Wi-Fi. Give this iPhone a fixed address on the router, and add the router with the code above.\(cellular)"
+    }
+}
+
+/// Data through Tether, today and this period per device, against the plan's allotment (patch 0016).
+struct DataSection: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let now = Date()
+        let meter = model.meter
+        let total = meter.periodTotal(now: now)
+        let start = meter.periodStart(now: now).formatted(.dateTime.month(.abbreviated).day())
+        Section {
+            ForEach(meter.addresses(now: now), id: \.self) { address in
+                LabeledContent(model.deviceName(address)) {
+                    Text("today \(Format.bytes(meter.today(address, now: now))), period \(Format.bytes(meter.period(address, now: now)))")
+                        .monospacedDigit()
+                }
+                .accessibilityIdentifier("data.device.\(address)")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(Format.bytes(total)) of \(Format.bytes(meter.allotment)) since \(start)")
+                    .monospacedDigit()
+                ProgressView(value: min(Double(total) / Double(max(meter.allotment, 1)), 1))
+                    .tint(total * 100 >= meter.allotment * 80 ? .orange : .accentColor)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("data.total")
+            Stepper("Allotment: \(meter.allotment / 1_000_000_000) GB",
+                    value: Binding(get: { Int(meter.allotment / 1_000_000_000) }, set: { model.setAllotment(gigabytes: $0) }),
+                    in: 1...2000)
+            Stepper("Resets on day \(meter.resetDay)",
+                    value: Binding(get: { meter.resetDay }, set: { model.setResetDay($0) }), in: 1...28)
+        } header: {
+            Text("Data")
+        } footer: {
+            Text("Counted through Tether only, a little over what the carrier counts. Notifications at 80% and 95% of the allotment.")
+        }
     }
 }
 

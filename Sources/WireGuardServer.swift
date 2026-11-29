@@ -21,6 +21,7 @@ final class WireGuardServer {
         }
         if let message = take(error) { throw Failure(message: message) }
         running = true
+        starts += 1
         do {
             try setPeers(setup)
         } catch {
@@ -37,6 +38,7 @@ final class WireGuardServer {
         TetherWGStop()
         running = false
         connectedAddresses = []
+        peerCounters = []
     }
 
     /// Lets in exactly the devices in `setup`. A removed device's open connections finish on their own.
@@ -82,15 +84,24 @@ final class WireGuardServer {
     /// The tunnel addresses of the devices with a recent handshake: set up and working, also
     /// before they sent anything. From the last `snapshot()`, so both describe the same moment.
     private(set) var connectedAddresses: Set<String> = []
+    /// Each device's byte counter and last handshake, from the last `snapshot()`, see `DataMeter`.
+    private(set) var peerCounters: [PeerCounter] = []
+    /// How many times it started. A new start counts from zero again.
+    private(set) var starts = 0
 
     private func currentRun() -> TrafficTotals {
         guard let json = take(TetherWGStats()), let data = json.data(using: .utf8),
               let stats = try? JSONDecoder().decode(GoStats.self, from: data) else {
             connectedAddresses = []
+            peerCounters = []
             egress = nil
             return TrafficTotals()
         }
         connectedAddresses = Set(stats.connected)
+        peerCounters = (stats.peers ?? []).map {
+            PeerCounter(address: $0.address, bytes: $0.rx + $0.tx,
+                        handshake: $0.handshake.flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil })
+        }
         egress = stats.egress.flatMap { $0.isEmpty ? nil : $0 }
         refused = stats.refused ?? 0
         return TrafficTotals(bytesUp: stats.up, bytesDown: stats.down)
@@ -108,6 +119,14 @@ final class WireGuardServer {
         let connected: [String]
         let egress: String?
         let refused: UInt64?
+        let peers: [GoPeer]?
+    }
+
+    private struct GoPeer: Decodable {
+        let address: String
+        let rx: UInt64
+        let tx: UInt64
+        let handshake: Int64?
     }
 }
 

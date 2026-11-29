@@ -11,6 +11,12 @@ protocol WireGuardServing: AnyObject {
     func setPeers(_ setup: WireGuardSetup) throws
     func snapshot() -> TrafficTotals
     func freeMemory()
+    /// Each device's counter, from the last `snapshot()`. None from the VPN extension.
+    var peerCounters: [PeerCounter] { get }
+}
+
+extension WireGuardServing {
+    var peerCounters: [PeerCounter] { [] }
 }
 
 extension WireGuardServer: WireGuardServing {}

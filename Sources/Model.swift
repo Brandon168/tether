@@ -14,6 +14,8 @@
 //   WireGuardSetup.swift  the hotspot address, WireGuard keys, devices and client configs, Foundation only
 //   WireGuardServer.swift  runs the WireGuard server (WireGuard/, Go)
 //   KeepAlive.swift, KeepAlivePolicy.swift  the silent sound that keeps Tether running
+//   DataMeter.swift     bytes per device per day, and the plan's allotment, Foundation only
+//   Notifier.swift      local notifications
 
 import OSLog
 import SwiftUI
@@ -91,6 +93,66 @@ final class Model: ObservableObject {
         egress = now
     }
 
+    /// Bytes per device per day, saved across launches, see `DataMeter`.
+    @Published private(set) var meter = Model.loadMeter()
+    private var meterStarts = 0
+    private var meterSaved = Date.distantPast
+    /// Counted since the last save.
+    private var meterDirty = false
+
+    /// Reads the devices' counters into the meter, on every watcher round, and warns at 80% and 95%
+    /// of the allotment. Returns what each device added since the last round.
+    @discardableResult
+    private func meterTick(now: Date = Date()) -> [String: UInt64] {
+        var m = meter
+        var added: [String: UInt64] = [:]
+        if !vpnMode, servers.app.running {
+            if servers.app.starts != meterStarts {
+                meterStarts = servers.app.starts
+                m.restart()
+            }
+            added = m.record(servers.app.peerCounters, at: now)
+            if !added.isEmpty { meterDirty = true }
+        }
+        if let percent = m.warning(now: now) {
+            let used = Format.bytes(m.periodTotal(now: now))
+            Self.append("data meter: \(percent)% of the allotment, \(used)")
+            Notifier.post("Tether: \(percent)% of your data", "Devices used \(used) of \(Format.bytes(m.allotment)) through Tether this period.",
+                          id: "meter.\(percent)")
+            meterSaved = .distantPast // the warning is saved at once, so it never comes twice
+            meterDirty = true
+        }
+        if m != meter { meter = m }
+        if meterDirty, now.timeIntervalSince(meterSaved) >= 30 { saveMeter(now: now) }
+        return added
+    }
+
+    /// The allotment in GB, the way the plan says it.
+    func setAllotment(gigabytes: Int) {
+        meter.allotment = UInt64(max(gigabytes, 1)) * 1_000_000_000
+        saveMeter()
+    }
+
+    func setResetDay(_ day: Int) {
+        meter.resetDay = day
+        saveMeter()
+    }
+
+    /// A device's name for the meter, or its tunnel address once it's removed.
+    func deviceName(_ address: String) -> String {
+        wireGuardPeers.first { $0.address == address }?.name ?? address
+    }
+
+    private func saveMeter(now: Date = Date()) {
+        meterSaved = now
+        meterDirty = false
+        if let data = try? JSONEncoder().encode(meter) { UserDefaults.standard.set(data, forKey: "dataMeter") }
+    }
+
+    private static func loadMeter() -> DataMeter {
+        UserDefaults.standard.data(forKey: "dataMeter").flatMap { try? JSONDecoder().decode(DataMeter.self, from: $0) } ?? DataMeter()
+    }
+
     /// When this build stops opening, from its provisioning profile. Nil without one.
     var expires: Date? = AppExpiry.installed { didSet { refreshExpiryWarning() } }
     /// "Tether stops opening in 2 days ...", in the last three days before `expires`. Refreshed by
@@ -161,6 +223,7 @@ final class Model: ObservableObject {
             while !Task.isCancelled {
                 self?.session.watch()
                 self?.noteEgress()
+                self?.meterTick()
                 // The slack lets iOS wake the app for this together with other timers.
                 let interval = KeepAlivePolicy.watchInterval(sceneActive: self?.session.sceneActive ?? false)
                 try? await Task.sleep(for: interval.every, tolerance: interval.tolerance)
@@ -247,6 +310,7 @@ final class Model: ObservableObject {
             model.startSampler() // samples at once, then every second again
         }
         observe(UIApplication.willResignActiveNotification) { model in
+            model.saveMeter()
             model.session.leftScreen()
             model.sampler?.cancel()
         }
