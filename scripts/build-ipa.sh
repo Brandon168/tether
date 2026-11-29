@@ -2,6 +2,8 @@
 # Builds an unsigned Tether.ipa for people who sign it themselves (SideStore, AltStore, Feather, a paid
 # certificate). The release workflow runs it, and it works the same on any Mac with Xcode:
 #   scripts/build-ipa.sh 1.2.0 out/
+# APP_BUNDLE_ID and TETHER_APP_GROUP, when set, replace project.yml's, for your own team's App ID and
+# app group (then sign with scripts/sign-ipa.py).
 # Writes out/Tether.ipa and out/LICENSES.txt, the licenses of the code inside it (also in the app).
 # The build number is the commit count (see project.yml), so it needs the full git history.
 set -euo pipefail
@@ -28,6 +30,7 @@ xcodegen generate --quiet
 xcodebuild archive -project Tether.xcodeproj -scheme Tether -configuration Release \
     -destination generic/platform=iOS -archivePath "$work/Tether.xcarchive" -derivedDataPath "$work/dd" \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= MARKETING_VERSION="$version" \
+    ${APP_BUNDLE_ID:+APP_BUNDLE_ID="$APP_BUNDLE_ID"} ${TETHER_APP_GROUP:+TETHER_APP_GROUP="$TETHER_APP_GROUP"} \
     | tail -3
 
 app=$work/Tether.xcarchive/Products/Applications/Tether.app
