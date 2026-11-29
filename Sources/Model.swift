@@ -16,6 +16,7 @@
 //   KeepAlive.swift, KeepAlivePolicy.swift  the silent sound that keeps Tether running
 //   DataMeter.swift     bytes per device per day, and the plan's allotment, Foundation only
 //   Notifier.swift      local notifications
+//   FailoverWatch.swift  notices the house moving onto Tether and back, Foundation only
 
 import OSLog
 import SwiftUI
@@ -127,6 +128,33 @@ final class Model: ObservableObject {
         return added
     }
 
+    /// The house on Tether: real traffic after a quiet spell, see `FailoverWatch`.
+    private var failover = FailoverWatch()
+    /// Since when real traffic goes through Tether, nil while only keepalives and pings do.
+    var failoverSince: Date? { failover.since }
+
+    /// Notifies when the house moves onto Tether, every 30 minutes while it stays, and when it's back.
+    private func noteFailover(_ added: [String: UInt64], now: Date = Date()) {
+        for event in failover.record(added, at: now) {
+            switch event {
+            case let .started(device, bytes):
+                let name = deviceName(device)
+                Self.append("failover: real traffic through Tether, mostly \(name)")
+                Notifier.post("The house is on your phone: \(name)",
+                              "Real traffic through Tether since \(now.formatted(date: .omitted, time: .shortened)), \(Format.bytes(bytes)) so far.",
+                              id: "failover")
+            case let .update(bytes, since):
+                let period = "\(Format.bytes(meter.periodTotal(now: now))) of \(Format.bytes(meter.allotment))"
+                Notifier.post("Still on your phone", "\(Format.bytes(bytes)) through Tether in \(Format.duration(now.timeIntervalSince(since))). This period: \(period).",
+                              id: "failover")
+            case let .ended(bytes, since):
+                Self.append("failover over: \(Format.bytes(bytes))")
+                Notifier.post("Back to normal", "Nothing but keepalives through Tether for \(Int(FailoverWatch.quietFor / 60)) minutes. It carried \(Format.bytes(bytes)) in \(Format.duration(now.timeIntervalSince(since))).",
+                              id: "failover")
+            }
+        }
+    }
+
     /// The allotment in GB, the way the plan says it.
     func setAllotment(gigabytes: Int) {
         meter.allotment = UInt64(max(gigabytes, 1)) * 1_000_000_000
@@ -223,7 +251,7 @@ final class Model: ObservableObject {
             while !Task.isCancelled {
                 self?.session.watch()
                 self?.noteEgress()
-                self?.meterTick()
+                if let added = self?.meterTick() { self?.noteFailover(added) }
                 // The slack lets iOS wake the app for this together with other timers.
                 let interval = KeepAlivePolicy.watchInterval(sceneActive: self?.session.sceneActive ?? false)
                 try? await Task.sleep(for: interval.every, tolerance: interval.tolerance)

@@ -14,4 +14,9 @@ enum Format {
         default: return String(format: "%.0f bit/s", bps)
         }
     }
+
+    /// "1 hr, 5 min", for how long something lasted.
+    static func duration(_ seconds: TimeInterval) -> String {
+        Duration.seconds(max(seconds, 60)).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
+    }
 }
