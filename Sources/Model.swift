@@ -18,6 +18,7 @@
 //   Notifier.swift      local notifications
 //   BatteryGuard.swift  stops sharing on a low battery, Foundation only
 //   FailoverWatch.swift  notices the house moving onto Tether and back, Foundation only
+//   SetupBackup.swift   the encrypted backup file of the setup and settings; BackupView.swift its screens
 
 import OSLog
 import SwiftUI
@@ -399,6 +400,43 @@ final class Model: ObservableObject {
 
     func resetWireGuard() {
         session.resetWireGuard()
+    }
+
+    var wireGuardLoaded: Bool { session.wireGuardLoaded }
+
+    /// What a backup saves (patch 0021). Nil while the saved setup isn't loaded: the keys in use then
+    /// are new ones nothing saved, and a backup of them would restore the wrong setup.
+    func backup() -> SetupBackup? {
+        guard session.wireGuardLoaded else { return nil }
+        return SetupBackup(created: Date(), madeBy: BuildInfo.text, setup: session.setup, meter: meter,
+                           batteryGuard: batteryGuard, vpnMode: vpnMode, wifiMode: wifiMode)
+    }
+
+    /// The setup first, so a failure throws and leaves everything as it was: in VPN mode the
+    /// extension's copy (it runs the server there), then the Keychain, putting the extension's copy
+    /// back if that fails. Only then the reload, the settings, and the server with the new keys.
+    func restore(_ backup: SetupBackup) throws {
+        var next = backup.setup
+        next.prepareReady() // the ready device now, so the extension's copy matches the Keychain's
+        let vpn = vpnMode
+        // Its 30 s sync may read this before the Keychain save below; a failed save puts the old one back at once.
+        if vpn { try ExtensionChannel.save(next) }
+        do {
+            try session.restoreWireGuard(next)
+        } catch {
+            if vpn { try? ExtensionChannel.save(session.setup) }
+            throw error
+        }
+        // A reload restarts the extension's server with the new key.
+        if vpn { ExtensionChannel.post(ExtensionChannel.reload) }
+        if let restored = backup.meter {
+            meter = restored
+            saveMeter()
+        }
+        if let g = backup.batteryGuard { setBatteryGuard(enabled: g.enabled, threshold: g.threshold) }
+        if let on = backup.wifiMode { setWiFiMode(on) }
+        if let on = backup.vpnMode, vpnAvailable { setVPNMode(on) }
+        syncWithHotspot()
     }
 
     func renameWireGuardDevice(_ id: WireGuardSetup.Peer.ID, to name: String) {

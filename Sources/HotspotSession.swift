@@ -303,6 +303,8 @@ final class HotspotSession {
     }
 
     var wireGuardNeedsReset: Bool { devices.needsReset }
+    /// The saved setup is the one in use, so a backup of it is real (not new keys nothing saved).
+    var wireGuardLoaded: Bool { devices.loaded }
 
     /// For the VPN extension, which needs it before the hotspot appears.
     var setup: WireGuardSetup { devices.setup }
@@ -315,6 +317,17 @@ final class HotspotSession {
         showSetupProblem()
         guard devices.loaded else { return }
         log("WireGuard keys started over")
+        if running, let boundHost { startWireGuard(on: boundHost) }
+    }
+
+    /// A restored backup's setup replaces the saved one, then the server starts again with its key and
+    /// devices. Throws, and changes nothing, when it can't be saved.
+    func restoreWireGuard(_ restored: WireGuardSetup) throws {
+        try devices.replace(with: restored)
+        lastDownload = nil // the old ready device's config mustn't be handed out again
+        publishSetup()
+        showSetupProblem()
+        log("WireGuard setup restored from a backup, \(devices.setup.peers.count) devices")
         if running, let boundHost { startWireGuard(on: boundHost) }
     }
 

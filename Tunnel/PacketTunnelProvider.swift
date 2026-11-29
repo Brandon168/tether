@@ -103,7 +103,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             } else if let setup, setup != loaded {
                 do {
-                    try server.setPeers(setup)
+                    if setup.serverPrivateKey != loaded?.serverPrivateKey, let boundHost {
+                        // A restored backup brings its own server key, which only a new start takes.
+                        try server.start(host: boundHost, setup: setup)
+                    } else {
+                        try server.setPeers(setup)
+                    }
                     loaded = setup
                 } catch {
                     fail("\(error)")

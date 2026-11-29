@@ -302,6 +302,17 @@ final class WireGuardDevices {
         do { try startAfresh() } catch { loadError = error }
     }
 
+    /// A restored backup's setup, used only once it's saved: a save that fails changes nothing.
+    /// Gets past a setup that can't be read, as `reset()` does, but keeps the backup's keys.
+    func replace(with restored: WireGuardSetup) throws {
+        var next = restored
+        next.prepareReady()
+        try secrets.save(JSONEncoder().encode(next))
+        setup = next
+        loadError = nil
+        readyError = nil
+    }
+
     /// A new server key and a ready device, used only once they're saved.
     private func startAfresh() throws {
         var fresh = WireGuardSetup.new()

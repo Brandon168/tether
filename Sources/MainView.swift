@@ -116,6 +116,8 @@ struct MainView: View {
                         .accessibilityIdentifier("app.wifiModeFooter")
                 }
 
+                BackupSection(model: model)
+
                 Section {
                 } footer: {
                     Text(BuildInfo.text)
