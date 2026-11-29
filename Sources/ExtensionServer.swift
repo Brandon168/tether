@@ -86,13 +86,22 @@ final class ExtensionServer: WireGuardServing {
             let home = NEOnDemandRuleConnect()
             home.interfaceTypeMatch = .wiFi
             home.ssidMatch = homeNetworks
+            // Cellular primary leaves it as it is (patch 0033): when home Wi-Fi loses its internet,
+            // iOS makes cellular primary while the iPhone stays on that Wi-Fi, which is exactly when
+            // the router fails over to Tether. A Disconnect here stopped the VPN then. Leaving home
+            // for cellular, the extension stops itself once Wi-Fi is gone (`homeOnly`).
+            let cellular = NEOnDemandRuleIgnore()
+            cellular.interfaceTypeMatch = .cellular
             let elsewhere = NEOnDemandRuleDisconnect()
             elsewhere.interfaceTypeMatch = .any
-            return [home, elsewhere]
+            return [home, cellular, elsewhere]
         }
 
+        /// Runs only at home: the extension leaves by itself when the iPhone has no Wi-Fi or hotspot.
+        var homeOnly: Bool { !manual && !homeNetworks.isEmpty }
+
         /// What's saved with the configuration, to tell whether it needs saving again.
-        var signature: String { manual || homeNetworks.isEmpty ? "everywhere" : "home:" + homeNetworks.sorted().joined(separator: "\n") }
+        var signature: String { homeOnly ? "home2:" + homeNetworks.sorted().joined(separator: "\n") : "everywhere" }
     }
 
     var plan = Plan()
@@ -103,6 +112,20 @@ final class ExtensionServer: WireGuardServing {
     /// try. With home networks and no manual start, it connects now only on one of them: on-demand
     /// decides the rest.
     func turnOn() async {
+        // One at a time (patch 0033): Start, a plan change and launch each call this, and two
+        // saves from the same load make the second fail with "configuration is stale".
+        let previous = turning
+        let task = Task { @MainActor in
+            await previous?.value
+            await self.turnOnNow()
+        }
+        turning = task
+        await task.value
+    }
+
+    private var turning: Task<Void, Never>?
+
+    private func turnOnNow(retry: Bool = true) async {
         let plan = self.plan
         do {
             let manager = try await NETunnelProviderManager.loadAllFromPreferences().first ?? NETunnelProviderManager()
@@ -111,6 +134,7 @@ final class ExtensionServer: WireGuardServing {
                 let proto = NETunnelProviderProtocol()
                 proto.providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".tunnel"
                 proto.serverAddress = "Tether"
+                proto.providerConfiguration = ["homeOnly": plan.homeOnly]
                 manager.protocolConfiguration = proto
                 manager.localizedDescription = "Tether"
                 manager.isEnabled = true
@@ -136,6 +160,10 @@ final class ExtensionServer: WireGuardServing {
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
+        } catch NEVPNError.configurationStale where retry {
+            // Saved elsewhere (Settings, another call) since the load: load it again once.
+            log("VPN mode: configuration was stale, loading it again")
+            await turnOnNow(retry: false)
         } catch {
             log("VPN mode: \(error)")
             problem = "Keep running with a VPN: \(error.localizedDescription)"

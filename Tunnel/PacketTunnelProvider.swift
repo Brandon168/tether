@@ -15,6 +15,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var loaded: WireGuardSetup?
     private var problem: String?
     private var published = ExtensionChannel.Status()
+    /// Since when the iPhone has had neither Wi-Fi nor a hotspot, for `leaveWithoutWiFi`.
+    private var noWiFiSince: Date?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "192.0.2.1")
@@ -92,7 +94,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Wi-Fi mode: the Wi-Fi address too, and sending over cellular, see WiFiMode.
         let wifiMode = WiFiMode.on
         WireGuardServer.setCellularOnly(wifiMode)
-        let hotspot = Interfaces.listenHosts(wifiMode: wifiMode)
+        let interfaces = Interfaces.ipv4()
+        let hotspot = Interfaces.listenHosts(in: interfaces, wifiMode: wifiMode)
+        leaveWithoutWiFi(interfaces)
         if server.running, hotspot != boundHost {
             server.stop()
             boundHost = nil
@@ -130,6 +134,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
         publish(always: false)
+    }
+
+    /// With home-only rules (patch 0033) cellular doesn't disconnect on-demand, so that a home
+    /// Wi-Fi without internet keeps the VPN. Away from home it stops here instead: a minute with no
+    /// Wi-Fi and no hotspot address, so a roam between access points doesn't end it. On-demand
+    /// connects it again on home Wi-Fi.
+    @MainActor
+    private func leaveWithoutWiFi(_ interfaces: [String]) {
+        let homeOnly = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["homeOnly"] as? Bool ?? false
+        guard homeOnly, Interfaces.wifiAddress(in: interfaces) == nil, Interfaces.hotspotAddress(in: interfaces) == nil else {
+            noWiFiSince = nil
+            return
+        }
+        let now = Date()
+        guard let since = noWiFiSince else { noWiFiSince = now; return }
+        if now.timeIntervalSince(since) >= 60 {
+            noWiFiSince = nil
+            cancelTunnelWithError(nil)
+        }
     }
 
     /// Counts this start and says how the run before it ended, for the diagnostics (patch 0024). A
