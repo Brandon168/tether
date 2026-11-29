@@ -1,0 +1,48 @@
+//go:build darwin
+
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"syscall"
+)
+
+// boundToInterface ties a socket to the interface that has host, before it binds.
+func boundToInterface(host netip.Addr) func(network, address string, c syscall.RawConn) error {
+	return func(_, _ string, c syscall.RawConn) error {
+		index, err := interfaceWith(host)
+		if err != nil {
+			return err
+		}
+		var failed error
+		if err := c.Control(func(fd uintptr) {
+			failed = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, index)
+		}); err != nil {
+			return err
+		}
+		return failed
+	}
+}
+
+func interfaceWith(host netip.Addr) (int, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return 0, err
+	}
+	for _, i := range interfaces {
+		addresses, err := i.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addresses {
+			if n, ok := a.(*net.IPNet); ok {
+				if ip, ok := netip.AddrFromSlice(n.IP); ok && ip.Unmap() == host {
+					return i.Index, nil
+				}
+			}
+		}
+	}
+	return 0, fmt.Errorf("no interface has %v", host)
+}

@@ -85,6 +85,7 @@ const (
 
 // limits are what a server may use. An app has room, a VPN extension doesn't.
 type limits struct {
+	boundInterface        bool  // ties the WireGuard socket to the hotspot's interface, see hostBind
 	memory                int64 // for SetMemoryLimit
 	cones, dials, conns   int   // per device, see the constants
 	totalConns            int   // for all devices together, 0 for no cap
@@ -96,7 +97,7 @@ var (
 		tcpBuffer: 2 << 20, tcpDefault: 256 << 10}
 	// iOS ended the test extension at about 48 MB, and this process has other things in it than
 	// Go's heap. The per-device caps leave room for a few devices, and totalConns holds for more.
-	extensionLimits = limits{memory: 34 << 20, cones: 64, dials: 64, conns: 96, totalConns: 192,
+	extensionLimits = limits{boundInterface: true, memory: 34 << 20, cones: 64, dials: 64, conns: 96, totalConns: 192,
 		tcpBuffer: 256 << 10, tcpDefault: 64 << 10}
 	current = appLimits
 )
