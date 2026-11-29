@@ -3,6 +3,7 @@
 package main
 
 /*
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <os/proc.h>
 #include <sys/resource.h>
@@ -21,8 +22,11 @@ static void footprint(uint64_t *now, uint64_t *peak) {
 	if (count >= TASK_VM_INFO_REV2_COUNT) *peak = info.ledger_phys_footprint_peak;
 }
 
+// iOS only: the macOS SDK marks os_proc_available_memory unavailable.
 static uint64_t available(void) {
-	if (__builtin_available(iOS 13.0, macOS 10.15, *)) return os_proc_available_memory();
+#if TARGET_OS_IPHONE
+	if (__builtin_available(iOS 13.0, *)) return os_proc_available_memory();
+#endif
 	return 0;
 }
 

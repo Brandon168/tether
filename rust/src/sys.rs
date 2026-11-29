@@ -274,6 +274,8 @@ pub fn process() -> Process {
         unsafe extern "C" {
             fn task_info(task: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
             static mach_task_self_: u32;
+            // iOS only: macOS marks it unavailable.
+            #[cfg(target_os = "ios")]
             fn os_proc_available_memory() -> usize;
             fn qos_class_self() -> u32;
         }
@@ -286,7 +288,10 @@ pub fn process() -> Process {
                 p.footprint_peak = info.ledger_phys_footprint_peak.max(0) as u64;
             }
         }
-        p.available = os_proc_available_memory() as u64;
+        #[cfg(target_os = "ios")]
+        {
+            p.available = os_proc_available_memory() as u64;
+        }
         p.darwin_bg = libc::getpriority(libc::PRIO_DARWIN_PROCESS, libc::getpid() as u32) == libc::PRIO_DARWIN_BG;
         p.thread_qos = qos_class_self();
         p.thread_bg = libc::getpriority(libc::PRIO_DARWIN_THREAD, 0) == libc::PRIO_DARWIN_BG;
