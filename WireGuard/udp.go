@@ -40,6 +40,12 @@ type cone struct {
 	last atomic.Int64
 	// dnsOnly holds while every packet has gone to port 53. Such a cone idles out after dnsIdle.
 	dnsOnly atomic.Bool
+	// answered is set by the first reply. A DNS-only cone that got its answer is done: a lookup
+	// takes a new port every time, so it idles out after dnsAnsweredIdle.
+	answered atomic.Bool
+	// evicted is set, under the server's s.mu, when a new flow took the cone's place at the cap.
+	// Its count was given back then, so its receiver doesn't give it back again.
+	evicted bool
 	once    sync.Once
 	// lock is the server's s.mu. Close takes it, and so does handing a reply to the device, so
 	// once Close returns no reply of this cone's can reach a device that gets its address later.
@@ -59,6 +65,9 @@ func (c *cone) sentTo(dst netip.AddrPort) {
 }
 
 func (c *cone) idle() time.Duration {
+	if c.dnsOnly.Load() && c.answered.Load() {
+		return dnsAnsweredIdle
+	}
 	if c.dnsOnly.Load() {
 		return dnsIdle
 	}
@@ -106,7 +115,10 @@ func (s *Server) cone(device netip.AddrPort) *cone {
 		}
 		return c
 	}
-	if !owner.IsValid() || full {
+	if !owner.IsValid() || s.closed {
+		return nil
+	}
+	if full && !s.evict(owner) {
 		return nil
 	}
 	// Wi-Fi mode pins the socket to cellular, see egress.control.
@@ -150,10 +162,51 @@ func (s *Server) cone(device netip.AddrPort) *cone {
 		if s.cones[device] == c {
 			delete(s.cones, device)
 		}
-		release(s.conesOf, owner)
+		if !c.evicted {
+			release(s.conesOf, owner)
+		}
 		s.mu.Unlock()
 	}()
 	return c
+}
+
+// dnsAnsweredIdle is how long a DNS-only cone lasts after its answer, for a retry or a second one.
+const dnsAnsweredIdle = 2 * time.Second
+
+// evict makes room for a new flow of owner's at the cap, instead of dropping it: the owner's
+// answered lookups go first, then its other lookups, then the cone the device sent through the
+// longest ago. False when it has none to close.
+func (s *Server) evict(owner netip.Addr) bool {
+	s.mu.Lock()
+	var victim *cone
+	rank := func(c *cone) int {
+		switch {
+		case c.dnsOnly.Load() && c.answered.Load():
+			return 0
+		case c.dnsOnly.Load():
+			return 1
+		}
+		return 2
+	}
+	for _, c := range s.cones {
+		if c.owner != owner || c.evicted {
+			continue
+		}
+		if victim == nil || rank(c) < rank(victim) || (rank(c) == rank(victim) && c.last.Load() < victim.last.Load()) {
+			victim = c
+		}
+	}
+	if victim != nil {
+		victim.evicted = true
+		delete(s.cones, victim.device)
+		release(s.conesOf, owner)
+	}
+	s.mu.Unlock()
+	if victim == nil {
+		return false
+	}
+	victim.Close() // takes s.mu, see cone.Close
+	return true
 }
 
 // send passes a device's packets on and counts them.
@@ -190,6 +243,7 @@ func (s *Server) receive(c *cone) {
 			continue
 		}
 		s.count(false, n)
+		c.answered.Store(true)
 		packets := replyPackets(src, c.device, buf[:n], s.nextID())
 		s.mu.Lock()
 		select {

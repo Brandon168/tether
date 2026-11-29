@@ -622,23 +622,6 @@ func TestAPortThatSendsElsewhereKeepsTheMinute(t *testing.T) {
 	}
 }
 
-// Past maxCones a new device port gets nothing, instead of one more socket and two goroutines.
-func TestConesStopAtTheCap(t *testing.T) {
-	s, _ := setup(t)
-	s.maxCones = 2
-	for port := uint16(5000); port < 5002; port++ {
-		if s.cone(netip.AddrPortFrom(netip.MustParseAddr("10.7.0.2"), port)) == nil {
-			t.Fatalf("cone %d refused under the cap", port)
-		}
-	}
-	if s.cone(netip.MustParseAddrPort("10.7.0.2:5002")) != nil {
-		t.Fatal("a third cone was made past a cap of 2")
-	}
-	if s.cone(netip.MustParseAddrPort("10.7.0.2:5000")) == nil {
-		t.Fatal("an existing cone was refused at the cap")
-	}
-}
-
 // A full-cone NAT lets a reply from anyone reach the device port, which is what makes a call or a
 // game connect directly after STUN.
 func TestUDPIsFullCone(t *testing.T) {
@@ -1343,8 +1326,22 @@ func TestADeviceAtItsConeCapLeavesOthersTheirs(t *testing.T) {
 			t.Fatalf("cone %d refused under the cap", port)
 		}
 	}
-	if s.cone(netip.MustParseAddrPort("10.7.0.2:5002")) != nil {
-		t.Fatal("a third cone was made past a cap of 2")
+	// At the cap a new port takes the place of the device's oldest cone instead of getting nothing
+	// (the router's 150-lookup burst got 64 answers when it was dropped).
+	first := s.cone(netip.MustParseAddrPort("10.7.0.2:5000"))
+	if s.cone(netip.MustParseAddrPort("10.7.0.2:5002")) == nil {
+		t.Fatal("a new port at the cap got no cone")
+	}
+	select {
+	case <-first.done:
+	case <-time.After(time.Second):
+		t.Fatal("the oldest cone wasn't closed to make room")
+	}
+	s.mu.Lock()
+	n := s.conesOf[netip.MustParseAddr("10.7.0.2")]
+	s.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("%d cones counted, want the cap of 2", n)
 	}
 	if s.cone(netip.MustParseAddrPort("10.7.0.3:5000")) == nil {
 		t.Fatal("the other device got no cone")
