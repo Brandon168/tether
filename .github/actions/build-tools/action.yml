@@ -1,7 +1,7 @@
 # The tools every workflow needs on GitHub's macOS runner, after actions/checkout: a fixed Xcode,
-# Go for WireGuard/, and XcodeGen.
+# Go for WireGuard/, Rust's iOS targets for rust/ (the runner image has rustup), and XcodeGen.
 name: Build tools
-description: Xcode, Go and XcodeGen
+description: Xcode, Go, Rust's iOS targets and XcodeGen
 inputs:
   xcode:
     description: The Xcode version, as in /Applications/Xcode_<version>.app on the runner image
@@ -37,3 +37,6 @@ runs:
         unzip -qo "$zip" -d "$RUNNER_TEMP"
         "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
         echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+    - name: Rust's iOS targets
+      shell: bash
+      run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios

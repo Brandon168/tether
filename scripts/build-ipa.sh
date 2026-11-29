@@ -61,6 +61,31 @@ licenses=$out/LICENSES.txt
                 cat "$file"
             done
         done
+    # The VPN extension links rust/ and its crates (the Rust core): the same, from cargo's resolve of
+    # what the iOS library depends on (normal dependencies only, not the test server's).
+    cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-ios \
+        --manifest-path rust/Cargo.toml | python3 -c '
+import json, os, sys
+m = json.load(sys.stdin)
+pkgs = {p["id"]: p for p in m["packages"]}
+nodes = {n["id"]: n for n in m["resolve"]["nodes"]}
+root = m["resolve"]["root"]
+seen, todo = set(), [root]
+while todo:
+    for d in nodes[todo.pop()]["deps"]:
+        if any(k["kind"] is None for k in d["dep_kinds"]) and d["pkg"] not in seen:
+            seen.add(d["pkg"]); todo.append(d["pkg"])
+for i in sorted(seen, key=lambda i: pkgs[i]["name"]):
+    p = pkgs[i]; d = os.path.dirname(p["manifest_path"])
+    files = sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().startswith(("licen", "copying", "notice")))
+    # A crate published from a workspace subfolder can miss the file; rust/licenses/ has those.
+    files = files or sorted(os.path.join("rust/licenses", f) for f in os.listdir("rust/licenses") if f.startswith(p["name"] + "-"))
+    if not files:
+        sys.exit("%s has no license file" % p["name"])
+    for f in files:
+        print("\n\n%s %s, %s\n" % (p["name"], p["version"], os.path.basename(f)))
+        print(open(f, errors="replace").read())
+'
 } > "$licenses"
 cp "$licenses" "$app/"
 

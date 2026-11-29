@@ -1,5 +1,11 @@
 import Foundation
+// The same C API from either server: the Go one (TetherWG) in the app, the Rust one (rust/,
+// TetherWGRust) in the VPN extension, whose target sets RUST_CORE.
+#if RUST_CORE
+import TetherWGRust
+#else
 import TetherWG
+#endif
 
 /// Runs the WireGuard server from WireGuard/ (Go, linked as TetherWG.xcframework). Only the main actor calls it. The Go side is thread-safe and quick, so nothing here waits.
 @MainActor

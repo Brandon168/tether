@@ -1,7 +1,7 @@
 import Foundation
 import Network
 import NetworkExtension
-import TetherWG
+import TetherWGRust // the Rust core, rust/
 
 /// Keeps the WireGuard server running without the app: iOS keeps a VPN extension alive and starts
 /// it again after a crash or a restart. It routes nothing, its one route is a test address, so the

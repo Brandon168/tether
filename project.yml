@@ -3,8 +3,9 @@ options:
   bundleIdPrefix: com.vsvirskyi
   deploymentTarget:
     iOS: "17.0"
-  # Builds the WireGuard server (Go) into WireGuard/build/TetherWG.xcframework. Skips when unchanged.
-  preGenCommand: scripts/build-wireguard.sh
+  # Builds the WireGuard servers: Go (the app's) into WireGuard/build/TetherWG.xcframework and Rust
+  # (the VPN extension's) into rust/build/TetherWGRust.xcframework. Each skips when unchanged.
+  preGenCommand: scripts/build-wireguard.sh && scripts/build-rust-core.sh
 settings:
   base:
     DEVELOPMENT_TEAM: 33TVZ53MZ2 # your team ID, see Xcode > Settings > Accounts
@@ -13,6 +14,9 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     # The app's bundle ID. Pass APP_BUNDLE_ID to xcodebuild to change it.
     APP_BUNDLE_ID: com.vsvirskyi.phoneshare
+    # The app group the app and the VPN extension share (ExtensionChannel.group reads it from
+    # Info.plist). A build signed with your own team needs one registered on that team.
+    TETHER_APP_GROUP: group.$(APP_BUNDLE_ID)
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1" # the built app gets the commit count instead, see postBuildScripts
 targets:
@@ -51,10 +55,17 @@ targets:
             ''|*[!0-9]*) echo "error: the build number from git is '$count', not a commit count" >&2; exit 1 ;;
           esac
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $count" "$TARGET_BUILD_DIR/$INFOPLIST_PATH"
+    entitlements:
+      path: Sources/Tether.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.application-groups: [$(TETHER_APP_GROUP)]
+        com.apple.developer.networking.wifi-info: true # home networks for VPN mode (patch 0026)
     info:
       path: Sources/Info.plist
       properties:
         UIBackgroundModes: [audio]
+        TetherAppGroup: $(TETHER_APP_GROUP)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
   TetherTunnel:
@@ -72,13 +83,20 @@ targets:
       - Sources/KeepAlivePolicy.swift
       - Sources/Traffic.swift
       - Sources/SpeedTest.swift
+    # The extension links the Rust core, not the Go server: same C API, a fraction of the memory.
     dependencies:
-      - framework: WireGuard/build/TetherWG.xcframework
+      - framework: rust/build/TetherWGRust.xcframework
         embed: false
+    entitlements:
+      path: Tunnel/TetherTunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.application-groups: [$(TETHER_APP_GROUP)]
     info:
       path: Tunnel/Info.plist
       properties:
         CFBundleDisplayName: TetherTunnel
+        TetherAppGroup: $(TETHER_APP_GROUP)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSLocalNetworkUsageDescription: Tether accepts connections from your devices on the hotspot network.
@@ -88,6 +106,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).tunnel
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) RUST_CORE # imports TetherWGRust, see WireGuardServer.swift
   TetherUITests:
     type: bundle.ui-testing
     platform: iOS

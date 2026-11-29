@@ -38,6 +38,8 @@ jobs:
           scripts/test-next-version.sh
       - name: WireGuard server tests
         run: go -C WireGuard test -race ./...
+      - name: Rust core tests
+        run: cargo test --locked --manifest-path rust/Cargo.toml
       - name: Fuzz the UDP replies
         run: go -C WireGuard test -run '^$' -fuzz FuzzReplyPackets -fuzztime 30s ./...
       # Fails only on a known vulnerability that Tether's code can reach. Pinned, like the actions.
