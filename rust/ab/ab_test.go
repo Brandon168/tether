@@ -703,3 +703,218 @@ func TestABDNS(t *testing.T) {
 	wg.Wait()
 	fmt.Printf("DNS paced: %d/300 answered; %s\n", ok.Load(), statusConns(c))
 }
+
+// manyServer: each connection asks for [down bytes, down rate B/s, up bytes] (3 little-endian
+// int64s), gets its download at that rate, takes the upload, then stays open until the client
+// closes it, like a keep-alive connection.
+func manyServer(t *testing.T) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				var req [24]byte
+				if _, err := io.ReadFull(c, req[:]); err != nil {
+					return
+				}
+				le := func(b []byte) int64 {
+					var v int64
+					for i := 7; i >= 0; i-- {
+						v = v<<8 | int64(b[i])
+					}
+					return v
+				}
+				size, rate, up := le(req[0:8]), le(req[8:16]), le(req[16:24])
+				uploaded := make(chan struct{})
+				go func() { io.CopyN(io.Discard, c, up); close(uploaded) }()
+				chunk := make([]byte, 16<<10)
+				var sent int64
+				start := time.Now()
+				for sent < size {
+					n, err := c.Write(chunk[:min(int64(len(chunk)), size-sent)])
+					sent += int64(n)
+					if err != nil {
+						return
+					}
+					if rate > 0 {
+						if ahead := time.Duration(float64(sent)/float64(rate)*1e9) - time.Since(start); ahead > 0 {
+							time.Sleep(ahead)
+						}
+					}
+				}
+				<-uploaded
+				var one [1]byte
+				c.Read(one[:]) // until the client closes
+			}()
+		}
+	}()
+	return viaRemote(l.Addr().String())
+}
+
+func statusFields(c *client, keys ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := c.net.DialContext(ctx, "tcp", "10.7.0.1:80")
+	if err != nil {
+		return "status: " + err.Error()
+	}
+	defer conn.Close()
+	conn.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	b, _ := io.ReadAll(conn)
+	s := string(b)
+	out := ""
+	for _, k := range keys {
+		q := `"` + k + `": `
+		if i := strings.Index(s, q); i >= 0 {
+			j := strings.IndexAny(s[i+len(q):], ",\n}")
+			out += k + "=" + s[i+len(q):i+len(q)+j] + " "
+		}
+	}
+	return out
+}
+
+// TestABMany is a router carrying a house: one device (10.7.0.4, the router's address) opens
+// AB_CONNS connections at once. AB_USED of them download AB_USED_SIZE quickly and then sit idle,
+// AB_ACTIVE stream at AB_ACTIVE_RATE B/s each for AB_HOLD, AB_UP upload AB_UP_SIZE, the rest get a
+// small answer and sit idle. Reports how many connected, the server's RSS and peak, and the
+// active streams' throughput; then everything closes and the RSS is read again.
+func TestABMany(t *testing.T) {
+	if os.Getenv("AB_ROLE") != "many" {
+		t.Skip()
+	}
+	env := func(k string, d int64) int64 {
+		if v, err := strconv.ParseInt(os.Getenv(k), 10, 64); err == nil {
+			return v
+		}
+		return d
+	}
+	n := int(env("AB_CONNS", 600))
+	used := int(env("AB_USED", 200))
+	active := int(env("AB_ACTIVE", 20))
+	ups := int(env("AB_UP", 10))
+	usedSize := env("AB_USED_SIZE", 1<<20)
+	rate := env("AB_ACTIVE_RATE", 500<<10)
+	upSize := env("AB_UP_SIZE", 4<<20)
+	hold := time.Duration(env("AB_HOLD", 15)) * time.Second
+	pid := os.Getenv("AB_PID")
+	keys := []string{"conns", "parked", "dials", "tcpRefused", "synDropped", "tcpBuffersKB", "footprintMB", "availableMB", "dialFailed"}
+	c := abClient(t, 2)
+	addr := manyServer(t)
+	time.Sleep(500 * time.Millisecond)
+	fmt.Printf("MANY before: %s\n", statusFields(c, keys...))
+	resetPeak(pid)
+	before := readProc(t, pid)
+	put := func(b []byte, v int64) {
+		for i := 0; i < 8; i++ {
+			b[i] = byte(v >> (8 * i))
+		}
+	}
+	var connected, failed, answered atomic.Int64
+	var activeBytes atomic.Int64
+	conns := make([]net.Conn, n)
+	var wg sync.WaitGroup
+	start := time.Now()
+	var activeStart, activeEnd time.Time
+	activeStart = start
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			conn, err := c.net.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				failed.Add(1)
+				return
+			}
+			connected.Add(1)
+			conns[i] = conn
+			var req [24]byte
+			size, r, up := int64(4096), int64(0), int64(0)
+			switch {
+			case i < active:
+				size, r = rate*int64(hold/time.Second), rate
+			case i < active+ups:
+				up = upSize
+			case i < active+ups+used:
+				size = usedSize
+			}
+			put(req[0:8], size)
+			put(req[8:16], r)
+			put(req[16:24], up)
+			conn.Write(req[:])
+			if up > 0 {
+				chunk := make([]byte, 16<<10)
+				for left := up; left > 0; left -= int64(len(chunk)) {
+					if _, err := conn.Write(chunk[:min(int64(len(chunk)), left)]); err != nil {
+						return
+					}
+				}
+			}
+			var w io.Writer = io.Discard
+			if i < active {
+				w = counter{&activeBytes}
+			}
+			got, _ := io.CopyN(w, conn, size)
+			if got == size {
+				answered.Add(1)
+			}
+		}()
+	}
+	// sample while the streams run
+	peakRSS := 0.0
+	var steady procSample
+	var steadyBytes int64
+	var steadyAt time.Time
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	tick := time.NewTicker(time.Second)
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		case <-tick.C:
+			p := readProc(t, pid)
+			peakRSS = max(peakRSS, p.rss)
+			if steadyAt.IsZero() && time.Since(start) >= 4*time.Second {
+				steady, steadyBytes, steadyAt = p, activeBytes.Load(), time.Now()
+			}
+			fmt.Printf("MANY t=%2.0fs connected=%d failed=%d answered=%d rss=%.1f  %s\n", time.Since(start).Seconds(), connected.Load(), failed.Load(), answered.Load(), p.rss, statusFields(c, keys...))
+		}
+	}
+	activeEnd = time.Now()
+	tick.Stop()
+	after := readProc(t, pid)
+	fmt.Printf("MANY all done in %.1fs: connected %d/%d, failed %d, answered %d; active %d x %.0f KB/s: %.1f Mbit/s total; server rss %.1f -> %.1f MB (peak %.1f, hwm %.1f), cpu %.2fs\n",
+		activeEnd.Sub(start).Seconds(), connected.Load(), n, failed.Load(), answered.Load(), active, float64(rate)/1024,
+		float64(activeBytes.Load())*8/1e6/activeEnd.Sub(activeStart).Seconds(), before.rss, after.rss, max(peakRSS, after.rss), after.hwm, (after.cpu-before.cpu).Seconds())
+	if !steadyAt.IsZero() && activeBytes.Load() > steadyBytes {
+		mb := float64(activeBytes.Load()-steadyBytes) / 1e6
+		secs := activeEnd.Sub(steadyAt).Seconds()
+		fmt.Printf("MANY steady (from 4s): active %.1f Mbit/s, server cpu %.0f%%, %.1f ms/MB\n", mb*8/secs, (after.cpu-steady.cpu).Seconds()/secs*100, float64((after.cpu-steady.cpu).Milliseconds())/mb)
+	}
+	time.Sleep(3 * time.Second)
+	idle := readProc(t, pid)
+	fmt.Printf("MANY held idle 3s: rss %.1f MB  %s\n", idle.rss, statusFields(c, keys...))
+	for _, conn := range conns {
+		if conn != nil {
+			conn.Close()
+		}
+	}
+	time.Sleep(5 * time.Second)
+	end := readProc(t, pid)
+	fmt.Printf("MANY closed, 5s later: rss %.1f MB  %s\n", end.rss, statusFields(c, keys...))
+}
+
+type counter struct{ n *atomic.Int64 }
+
+func (c counter) Write(p []byte) (int, error) { c.n.Add(int64(len(p))); return len(p), nil }

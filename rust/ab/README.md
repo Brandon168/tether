@@ -16,6 +16,6 @@ Setup, in a scratch directory next to a checkout of this repository:
     cargo build --release --features test-server --manifest-path <repo>/rust/Cargo.toml   # rust-server
     cp <repo>/rust/ab/*.sh ..
 
-Run: `./run.sh go go1; ./run.sh rust rust1` (AB_IDLE=60s). six.sh runs six parallel downloads,
+Run: `./run.sh go go1; ./run.sh rust rust1` (AB_IDLE=60s). six.sh runs six parallel downloads, many.sh one device with 600 connections (a router carrying a house; TETHER_TEST_MEMORY_MB=50 in SERVER_ENV for the extension's limit),
 dns.sh a DNS burst (in `unshare -rn`), real.sh real hosts. pingns.sh checks ping and its TCP probe
 fallback in a user+net namespace, for hosts where unprivileged ICMP sockets are off.

@@ -180,6 +180,50 @@ started it again about 3 minutes later. Cause unknown. In a real outage the phon
 out through the router's failover path, which is the phone itself, so iOS may never reach that
 stage; not confirmed.
 
+## A router carrying a house: TCP admission and memory
+
+In a real outage the router failed over to the phone and every TCP connect from the house got a
+reset within milliseconds, while ping and DNS worked. The extension had fixed caps per device (64
+dials, 96 connections) and 192 in total, and a router is one device: it NATs the whole house to one
+tunnel address. Over a cap the SYN went to smoltcp with no listener, which answers with a reset, and
+nothing counted it. The house had about 270 TCP flows open at a quiet hour.
+
+The caps were there for memory: each connection had fixed smoltcp buffers (128 KB from the device,
+256 KB to it), and a buffer's pages count against the extension's ~50 MB limit once data has passed
+through them. The fix replaces counts with memory:
+
+- **Admission by memory.** A SYN is refused only when `os_proc_available_memory` (less buffer bytes
+  added in the last second, not yet in the footprint) is under 6 MB. Refusals are counted
+  (`tcpRefused`, `lastTcpRefused` in status.json), and so are SYNs dropped while 4,096 dials are in
+  flight (`synDropped`, `lastSynDropped`).
+- **Buffers that follow the rate.** Each connection starts at 4 KB from the device and 8 KB to it. A
+  buffer that moves half its size within 100 ms doubles (so it always holds about 200 ms at the
+  connection's rate) up to the old sizes, while more than 12 MB stays available; once a second a
+  buffer four times bigger than its last two seconds need, or idle for two seconds, shrinks back.
+  smoltcp keeps the data and the out-of-order segments across a resize, and its window scale is
+  chosen for the largest size at the SYN-ACK (vendor/smoltcp, marked TETHER).
+- **Quiet connections parked.** smoltcp walks every socket on every poll, and idle connections cost
+  the busy ones: with 594 idle connections next to 6 streams, CPU per MB rose about 80%. A
+  connection with nothing in flight for a second is parked: smoltcp's polls and the core's pump skip
+  it until a packet, an iPhone socket event or the next one-second tick (which runs its timers) wakes
+  it.
+
+Linux A/B harness, one device opening 600 connections at once (TestABMany, ab/many.sh), the server
+under a simulated 50 MB limit (`TETHER_TEST_MEMORY_MB`); 20 streams at 500 KB/s each, 200
+connections that download 1 MB and then sit idle, 10 that upload 4 MB, the rest idle after a small
+answer:
+
+| | Connected | Server RSS, peak | Buffers at the end |
+|---|---|---|---|
+| Before (caps) | 96 of 600 | 18.6 MB at 96 | |
+| Old fixed buffers, no caps | 600 | 69.8 MB | 222 MB allocated |
+| This change | 600 | 33.8 MB (31.0 with glibc returning freed buffers) | 12.1 MB, 7.3 idle |
+
+With the limit set to 12 MB the same run admitted 118 connections and refused 482, all counted.
+Throughput didn't change: 6 streams paced to 91 Mbit/s cost 23.8 vs 23.9 ms/MB before and after (3
+runs each), 26.4 with 594 idle connections beside them; unpaced, 1 stream 2.8 Gbit/s and 6 streams
+2.3 Gbit/s on both builds, within noise.
+
 ## Longevity
 
 A test extension (same packet-tunnel setup) ran about 21 hours with the screen off, through 1,166
