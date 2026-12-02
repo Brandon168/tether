@@ -309,12 +309,43 @@ pub fn process() -> Process {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        p.available = available_memory().unwrap_or(0); // tests: under TETHER_TEST_MEMORY_MB
+    }
     let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
         p.fd_limit = (lim.rlim_cur as u64).min(1 << 14) as usize;
         p.fds = (0..p.fd_limit as i32).filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1).count();
     }
     p
+}
+
+/// How much more memory the process may take before iOS ends it (os_proc_available_memory), or
+/// under TETHER_TEST_MEMORY_MB less the RSS on Linux (tests). None where there's no such limit, or
+/// when iOS doesn't say (it answers 0 for a process without one).
+pub fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        let a = unsafe { os_proc_available_memory() } as u64;
+        return (a > 0).then_some(a);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+        let limit = (*LIMIT.get_or_init(|| std::env::var("TETHER_TEST_MEMORY_MB").ok()?.parse::<u64>().ok().map(|m| m << 20)))?;
+        // statm's second field: resident pages
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let rss = pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        return Some(limit.saturating_sub(rss));
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
 /// Raises the open-file limit to what the process may have, as Go's runtime does at start: each

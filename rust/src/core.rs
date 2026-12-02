@@ -59,12 +59,17 @@ pub const DRAIN_BASE: usize = 4 << 20;
 pub struct Settings {
     pub bound_interface: bool,
     pub cones: usize,
-    pub dials: usize,
-    pub conns: usize,
-    pub total_conns: usize,
-    /// smoltcp's buffers per connection: from the device (upload) and to it (download).
+    /// smoltcp's buffers per connection, from the device (upload) and to it (download): each
+    /// starts at its _min and grows with the connection's rate up to the most (tcp.rs, tune).
     pub tcp_rx: usize,
     pub tcp_tx: usize,
+    pub tcp_rx_min: usize,
+    pub tcp_tx_min: usize,
+    /// Memory admission, in bytes the process may still take (sys::available_memory): under
+    /// admit_floor a new connection is refused, under grow_floor buffers don't grow and idle ones
+    /// shrink at once. No count caps: a router carries a whole house as one device.
+    pub admit_floor: u64,
+    pub grow_floor: u64,
     /// Tests: this address stands for 127.0.0.1, see rust-server.rs.
     pub remote: Option<Ipv4Addr>,
     /// Tests: packets to the devices dropped, per 10,000 (TETHER_TEST_LOSS).
@@ -76,9 +81,33 @@ pub struct Settings {
 impl Settings {
     pub fn current() -> Settings {
         let mut s = if EXTENSION.load(Ordering::Relaxed) {
-            Settings { bound_interface: true, cones: 256, dials: 64, conns: 96, total_conns: 192, tcp_rx: 128 << 10, tcp_tx: 256 << 10, remote: None, loss: 0, queue: None }
+            Settings {
+                bound_interface: true,
+                cones: 256,
+                tcp_rx: 128 << 10,
+                tcp_tx: 256 << 10,
+                tcp_rx_min: 4 << 10,
+                tcp_tx_min: 8 << 10,
+                admit_floor: 6 << 20,
+                grow_floor: 12 << 20,
+                remote: None,
+                loss: 0,
+                queue: None,
+            }
         } else {
-            Settings { bound_interface: false, cones: 256, dials: 256, conns: 512, total_conns: 0, tcp_rx: 256 << 10, tcp_tx: 512 << 10, remote: None, loss: 0, queue: None }
+            Settings {
+                bound_interface: false,
+                cones: 256,
+                tcp_rx: 256 << 10,
+                tcp_tx: 512 << 10,
+                tcp_rx_min: 4 << 10,
+                tcp_tx_min: 8 << 10,
+                admit_floor: 6 << 20,
+                grow_floor: 12 << 20,
+                remote: None,
+                loss: 0,
+                queue: None,
+            }
         };
         #[cfg(not(target_os = "ios"))]
         if let Ok(v) = std::env::var("TETHER_TEST_REMOTE") {
@@ -100,6 +129,14 @@ impl Settings {
         if let Some(v) = std::env::var("TETHER_TCP_TX").ok().and_then(|v| v.parse().ok()) {
             s.tcp_tx = v;
         }
+        if let Some(v) = std::env::var("TETHER_TCP_RX_MIN").ok().and_then(|v| v.parse().ok()) {
+            s.tcp_rx_min = v;
+        }
+        if let Some(v) = std::env::var("TETHER_TCP_TX_MIN").ok().and_then(|v| v.parse().ok()) {
+            s.tcp_tx_min = v;
+        }
+        s.tcp_rx_min = s.tcp_rx_min.min(s.tcp_rx);
+        s.tcp_tx_min = s.tcp_tx_min.min(s.tcp_tx);
         s
     }
 }

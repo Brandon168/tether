@@ -48,6 +48,12 @@ pub struct Counters {
     pub to_device_dropped: u64,
     pub wg_send_failed: u64,
     pub last_wg_send_error: Option<Event>,
+    /// SYNs answered with a reset because the extension was close to its memory limit.
+    pub tcp_refused: u64,
+    pub last_tcp_refused: Option<Event>,
+    /// SYNs dropped because MAX_IN_FLIGHT dials were under way (the device sends them again).
+    pub syn_dropped: u64,
+    pub last_syn_dropped: Option<Event>,
 }
 
 pub static DIAG: Mutex<Counters> = Mutex::new(Counters {
@@ -69,6 +75,10 @@ pub static DIAG: Mutex<Counters> = Mutex::new(Counters {
     to_device_dropped: 0,
     wg_send_failed: 0,
     last_wg_send_error: None,
+    tcp_refused: 0,
+    last_tcp_refused: None,
+    syn_dropped: 0,
+    last_syn_dropped: None,
 });
 
 /// What Swift says about the process, see TetherWGSetInfo.
@@ -234,8 +244,11 @@ pub fn report(c: &mut Core) -> String {
         "cones": c.udp.len(),
         "conesEvicted": c.udp.evicted,
         "tcpStates": c.tcp_states(),
-        "limits": {"cones": s.cones, "dials": s.dials, "conns": s.conns, "totalConns": s.total_conns,
-                   "tcpBuffer": s.tcp_tx, "tcpDefault": s.tcp_rx},
+        "limits": {"cones": s.cones, "tcpRx": [s.tcp_rx_min, s.tcp_rx], "tcpTx": [s.tcp_tx_min, s.tcp_tx],
+                   "admitFloorMB": mb(s.admit_floor), "growFloorMB": mb(s.grow_floor)},
+        "tcpBuffersKB": c.tcp_buffers() / 1024,
+        "tcpRefused": d.tcp_refused,
+        "synDropped": d.syn_dropped,
         "dialOK": d.dial_ok,
         "dialFailed": d.dial_failed,
         "ping": {
@@ -255,7 +268,7 @@ pub fn report(c: &mut Core) -> String {
         "cpuAvgPercent": if up_for.is_zero() { 0.0 } else { round1(used.as_secs_f64() / up_for.as_secs_f64() * 100.0) },
         "uptimeHours": (up_for.as_secs_f64() / 3600.0 * 100.0).floor() / 100.0,
         "core": "rust",
-        "rust": {"heapMB": mb(heap_in_use()), "sockets": c.sockets.iter().count(), "peers": c.peers.len(), "threads": p.threads},
+        "rust": {"heapMB": mb(heap_in_use()), "sockets": c.sockets.iter().count(), "parked": c.tcp_parked(), "peers": c.peers.len(), "threads": p.threads},
         "process": {
             "footprintMB": mb(p.footprint), "footprintPeakMB": mb(p.footprint_peak), "availableMB": mb(p.available),
             "darwinBG": p.darwin_bg, "threadQoS": format!("{:#x}", p.thread_qos), "threadBG": p.thread_bg,
@@ -265,7 +278,12 @@ pub fn report(c: &mut Core) -> String {
     if let Some(e) = st.get("egress") {
         r["egress"] = e.clone();
     }
-    for (k, e) in [("lastDialError", &d.last_dial_error), ("lastWGSendError", &d.last_wg_send_error)] {
+    for (k, e) in [
+        ("lastDialError", &d.last_dial_error),
+        ("lastWGSendError", &d.last_wg_send_error),
+        ("lastTcpRefused", &d.last_tcp_refused),
+        ("lastSynDropped", &d.last_syn_dropped),
+    ] {
         if e.is_some() {
             r[k] = Event::json(e);
         }

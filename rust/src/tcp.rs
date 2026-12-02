@@ -1,6 +1,11 @@
-//! TCP: smoltcp ends each device connection, and an iPhone socket makes it again. A SYN is
-//! counted against its device's caps and its dial starts at once; smoltcp holds the SYN-ACK until
-//! the dial is made, and a refused dial is a reset, so the device sees what it would from the host.
+//! TCP: smoltcp ends each device connection, and an iPhone socket makes it again. A SYN's dial
+//! starts at once; smoltcp holds the SYN-ACK until the dial is made, and a refused dial is a reset,
+//! so the device sees what it would from the host.
+//!
+//! No count caps: a router carries a whole house as one device. A SYN is refused only when the
+//! extension is close to its memory limit (Settings::admit_floor). Each connection's buffers start
+//! small and grow with its rate (tune), and shrink again when it slows or goes idle (tcp_tick), so
+//! memory follows the bytes in flight, not the number of connections.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -14,7 +19,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp::{self, State};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
-use crate::core::{Core, DIAL_TIMEOUT, DRAIN_BASE, MAX_IN_FLIGHT, TCP_BASE};
+use crate::core::{Core, DIAL_TIMEOUT, DRAIN_BASE, MAX_IN_FLIGHT, Settings, TCP_BASE};
 use crate::diag::{DIAG, Event};
 use crate::net::{self, SERVER_ADDR, STATUS_PORT};
 use crate::sys;
@@ -52,6 +57,20 @@ pub struct Conn {
     /// Aborted: removed once smoltcp has sent its reset.
     dead: bool,
     tuple: (SocketAddr, SocketAddr),
+    /// Bytes moved up (device to remote) and down since `window` began (growing), and since the
+    /// last tick and the one before (shrinking).
+    window: Instant,
+    win: [usize; 2],
+    tick: [usize; 2],
+    prev: [usize; 2],
+    /// The most each buffer may grow to: the settings', or less when smoltcp refused a size
+    /// (a device that didn't ask for window scaling can't be offered more than 64 KB).
+    max: [usize; 2],
+    /// Quiet for a second with nothing in flight: smoltcp's polls skip it (SocketSet::park) until
+    /// a packet, an iPhone socket event or the next tick wakes it.
+    parked: bool,
+    /// Where its id is in Tcp::awake while it isn't parked.
+    awake_at: usize,
 }
 
 /// A connection smoltcp is done with whose upload the iPhone socket hasn't taken yet.
@@ -69,6 +88,10 @@ const HALF_OPEN_WAIT: Duration = Duration::from_secs(60);
 /// How long a closed connection's last upload may take to leave.
 const DRAIN_WAIT: Duration = Duration::from_secs(120);
 
+/// A buffer that moves half its size within this doubles: it holds at least 200 ms at the
+/// connection's rate, so a device up to 200 ms away is never held back by the window.
+const GROW_WINDOW: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 pub struct Tcp {
     conns: Slab<Conn>,
@@ -78,6 +101,11 @@ pub struct Tcp {
     pub dials: HashMap<IpAddr, usize>,
     pub open: HashMap<IpAddr, usize>,
     dialing: usize,
+    /// The connections that aren't parked, the ones pump_all looks at.
+    awake: Vec<usize>,
+    /// Buffer bytes added since the last tick: what the footprint may not show yet, since a
+    /// buffer's pages count once they're written.
+    pending: usize,
     /// The speed test under way: the connection that asked for it, and when.
     speedtest: Option<(usize, Instant)>,
 }
@@ -89,6 +117,36 @@ fn release(m: &mut HashMap<IpAddr, usize>, k: IpAddr) {
             m.remove(&k);
         }
     }
+}
+
+/// Counts what a connection moved, and doubles a buffer that moved half its size within
+/// GROW_WINDOW, up to the most and while memory allows. True when a buffer grew.
+fn tune(c: &mut Conn, sock: &mut tcp::Socket, s: &Settings, pending: &mut usize, moved: [usize; 2], now: Instant) -> bool {
+    if now.duration_since(c.window) >= GROW_WINDOW {
+        c.window = now;
+        c.win = [0; 2];
+    }
+    let mut grew = false;
+    for (i, &m) in moved.iter().enumerate() {
+        c.win[i] += m;
+        c.tick[i] += m;
+        let cap = if i == 0 { sock.recv_capacity() } else { sock.send_capacity() };
+        if c.win[i] * 2 < cap || cap >= c.max[i] {
+            continue;
+        }
+        let new = (cap * 2).min(c.max[i]);
+        if !room(s, *pending, new) {
+            continue;
+        }
+        if if i == 0 { sock.resize_recv(new) } else { sock.resize_send(new) } {
+            c.win[i] = 0;
+            *pending += new - cap;
+            grew = true;
+        } else {
+            c.max[i] = cap;
+        }
+    }
+    grew
 }
 
 fn endpoint(a: SocketAddr) -> IpEndpoint {
@@ -103,6 +161,17 @@ fn note_dial_error(e: String) {
     let mut d = DIAG.lock().unwrap();
     d.dial_failed += 1;
     d.last_dial_error = Some(Event::now(e));
+}
+
+/// Whether the process can take `extra` more bytes of buffer, besides the `pending` ones, and
+/// stay above the grow floor.
+fn room(s: &Settings, pending: usize, extra: usize) -> bool {
+    sys::available_memory().is_none_or(|a| a.saturating_sub(pending as u64) >= s.grow_floor + extra as u64)
+}
+
+/// A buffer size for `need` bytes: twice it, a power of two, within min..=max.
+fn sized(need: usize, min: usize, max: usize) -> usize {
+    (need.saturating_mul(2)).next_power_of_two().clamp(min, max)
 }
 
 impl Core {
@@ -127,6 +196,19 @@ impl Core {
         (self.tcp.open.values().sum(), self.tcp.dials.values().sum())
     }
 
+    /// Connections smoltcp's polls skip for now (parked).
+    pub fn tcp_parked(&self) -> usize {
+        self.tcp.conns.iter().filter(|(_, c)| c.parked).count()
+    }
+
+    /// smoltcp's buffers across connections, receive and transmit, in bytes.
+    pub fn tcp_buffers(&self) -> usize {
+        self.tcp.conns.iter().map(|(_, c)| {
+            let s = self.sockets.get::<tcp::Socket>(c.handle);
+            s.recv_capacity() + s.send_capacity()
+        }).sum()
+    }
+
     /// A TCP packet from a device, owned by owner.
     pub fn tcp_packet(&mut self, owner: IpAddr, p: Vec<u8>) {
         let Some((src, dst)) = net::addresses(&p) else { return };
@@ -143,6 +225,7 @@ impl Core {
             if syn && matches!(self.tcp.conns[id].phase, Phase::Dialing(_)) {
                 return; // sent again while the dial is under way
             }
+            self.wake(id); // a parked socket would answer with a reset
             self.dev.rx.push_back(p);
             return;
         }
@@ -151,19 +234,35 @@ impl Core {
             return;
         }
         if self.tcp.dialing >= MAX_IN_FLIGHT {
+            let mut d = DIAG.lock().unwrap();
+            d.syn_dropped += 1;
+            d.last_syn_dropped = Some(Event::now(format!("tcp {} -> {}: {} dials in flight", tuple.0, tuple.1, self.tcp.dialing)));
             return; // dropped, and the device sends it again
         }
         let minute = self.minute();
         self.dests.saw(dst, minute);
         let status = dst == IpAddr::V4(SERVER_ADDR) && dport == STATUS_PORT;
-        let s = &self.settings;
-        let total: usize = self.tcp.open.values().sum();
-        let refuse = self.tcp.dials.get(&owner).copied().unwrap_or(0) >= s.dials
-            || self.tcp.open.get(&owner).copied().unwrap_or(0) >= s.conns
-            || (s.total_conns > 0 && total >= s.total_conns)
-            || (!status && !net::forwardable(dst));
-        if refuse {
-            self.dev.rx.push_back(p);
+        if !status && !net::forwardable(dst) {
+            self.dev.rx.push_back(p); // a reset
+            return;
+        }
+        // Admission: memory, not counts. The diagnostics always get in.
+        if !status
+            && let Some(a) = sys::available_memory().map(|a| a.saturating_sub(self.tcp.pending as u64))
+            && a < self.settings.admit_floor
+        {
+            let mut d = DIAG.lock().unwrap();
+            d.tcp_refused += 1;
+            d.last_tcp_refused = Some(Event::now(format!(
+                "tcp {} -> {}: {:.1} MB available, under {:.1} MB, {} connections",
+                tuple.0,
+                tuple.1,
+                a as f64 / 1048576.0,
+                self.settings.admit_floor as f64 / 1048576.0,
+                self.tcp.conns.len()
+            )));
+            drop(d);
+            self.dev.rx.push_back(p); // a reset
             return;
         }
         let mut stream = None;
@@ -181,10 +280,11 @@ impl Core {
         // socket can take.
         let t = self.now();
         self.iface.poll(t, &mut self.dev, &mut self.sockets);
-        let mut sock = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; self.settings.tcp_rx]),
-            tcp::SocketBuffer::new(vec![0u8; self.settings.tcp_tx]),
-        );
+        // The diagnostics answer in one write, so their buffer is the whole size.
+        let (rx, tx) = (self.settings.tcp_rx_min, if status { self.settings.tcp_tx } else { self.settings.tcp_tx_min });
+        let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; rx]), tcp::SocketBuffer::new(vec![0u8; tx]));
+        // The window scale of the largest receive buffer, so it can grow past 64 KB.
+        sock.set_window_scale_capacity(self.settings.tcp_rx);
         sock.set_nagle_enabled(false);
         sock.set_congestion_control(tcp::CongestionControl::Cubic);
         // A device that leaves the hotspot never closes its connections. Keepalive finds them.
@@ -195,6 +295,7 @@ impl Core {
             return;
         }
         let handle = self.sockets.add(sock);
+        self.tcp.pending += rx + tx;
         let phase = if status { Phase::Status(Instant::now() + Duration::from_secs(5), vec![], Reply::Reading) } else { Phase::Dialing(Instant::now() + DIAL_TIMEOUT) };
         let entry = self.tcp.conns.vacant_entry();
         let id = entry.key();
@@ -216,7 +317,15 @@ impl Core {
             heard: Instant::now(),
             dead: false,
             tuple,
+            window: Instant::now(),
+            win: [0; 2],
+            tick: [0; 2],
+            prev: [0; 2],
+            max: [self.settings.tcp_rx, self.settings.tcp_tx],
+            parked: false,
+            awake_at: self.tcp.awake.len(),
         });
+        self.tcp.awake.push(id);
         self.tcp.by_tuple.insert(tuple, id);
         *self.tcp.open.entry(owner).or_default() += 1;
         if !status {
@@ -266,6 +375,7 @@ impl Core {
     }
 
     pub fn tcp_event(&mut self, id: usize, readable: bool, writable: bool, error: bool) {
+        self.wake(id);
         let Some(c) = self.tcp.conns.get_mut(id) else { return };
         if c.dead {
             return;
@@ -311,8 +421,50 @@ impl Core {
         }
     }
 
+    /// Lets smoltcp's polls and pump_all see a parked connection again.
+    fn wake(&mut self, id: usize) {
+        if let Some(c) = self.tcp.conns.get_mut(id)
+            && c.parked
+        {
+            c.parked = false;
+            c.awake_at = self.tcp.awake.len();
+            self.tcp.awake.push(id);
+            self.sockets.park(c.handle, false);
+        }
+    }
+
+    /// Takes a quiet connection out of smoltcp's polls and pump_all, see Conn::parked.
+    fn park(&mut self, id: usize) {
+        let c = &mut self.tcp.conns[id];
+        if !c.parked {
+            c.parked = true;
+            self.sockets.park(c.handle, true);
+            let at = c.awake_at;
+            self.unlist(at);
+        }
+    }
+
+    /// Takes the entry at `at` out of the awake list; the last one moves into its place.
+    fn unlist(&mut self, at: usize) {
+        self.tcp.awake.swap_remove(at);
+        if let Some(&moved) = self.tcp.awake.get(at) {
+            self.tcp.conns[moved].awake_at = at;
+        }
+    }
+
+    /// Takes a connection out of the tables (its smoltcp socket stays to the caller).
+    fn take(&mut self, id: usize) -> Conn {
+        let c = self.tcp.conns.remove(id);
+        if !c.parked {
+            self.unlist(c.awake_at);
+        }
+        self.tcp.by_tuple.remove(&c.tuple);
+        c
+    }
+
     /// Aborts a connection: a reset to the device, the iPhone socket closed.
     fn kill(&mut self, id: usize) {
+        self.wake(id);
         let Some(c) = self.tcp.conns.get_mut(id) else { return };
         if c.dead {
             return;
@@ -336,8 +488,7 @@ impl Core {
         if !self.tcp.conns[id].dead {
             self.kill(id);
         }
-        let c = self.tcp.conns.remove(id);
-        self.tcp.by_tuple.remove(&c.tuple);
+        let c = self.take(id);
         release(&mut self.tcp.open, c.owner);
         self.sockets.remove(c.handle);
     }
@@ -346,14 +497,17 @@ impl Core {
     /// something new to send.
     pub fn pump_all(&mut self) -> bool {
         let mut changed = false;
-        let ids: Vec<usize> = self.tcp.conns.iter().map(|(i, _)| i).collect();
+        let now = Instant::now();
+        let ids = self.tcp.awake.clone();
         for id in ids {
-            changed |= self.pump(id);
+            if self.tcp.conns.contains(id) {
+                changed |= self.pump(id, now);
+            }
         }
         changed
     }
 
-    fn pump(&mut self, id: usize) -> bool {
+    fn pump(&mut self, id: usize, now: Instant) -> bool {
         let c = &mut self.tcp.conns[id];
         let sock = self.sockets.get_mut::<tcp::Socket>(c.handle);
         if c.dead {
@@ -376,6 +530,7 @@ impl Core {
         }
         let mut changed = false;
         let mut failed = false;
+        let mut moved = [0usize; 2];
         let st = c.stream.as_mut().unwrap();
         // device -> remote
         while c.writable && sock.can_recv() {
@@ -385,6 +540,7 @@ impl Core {
             }) {
                 Ok(Ok(n)) => {
                     self.up += n as u64;
+                    moved[0] += n;
                     changed = true;
                 }
                 Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => c.writable = false,
@@ -415,7 +571,8 @@ impl Core {
                 }
                 Ok(Ok(n)) => {
                     self.down += n as u64;
-                    c.heard = Instant::now();
+                    moved[1] += n;
+                    c.heard = now;
                     changed = true;
                 }
                 Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => c.readable = false,
@@ -423,6 +580,9 @@ impl Core {
                 Ok(Err(_)) => failed = true,
                 Err(_) => break,
             }
+        }
+        if moved != [0, 0] && tune(c, sock, &self.settings, &mut self.tcp.pending, moved, now) {
+            changed = true; // more room: the window opens, or the remote's next bytes fit
         }
         let state = sock.state();
         if failed {
@@ -450,8 +610,7 @@ impl Core {
             let owner = c.owner;
             match stream {
                 Some(st) if !pending.is_empty() => {
-                    let c = self.tcp.conns.remove(id);
-                    self.tcp.by_tuple.remove(&c.tuple);
+                    let c = self.take(id);
                     self.sockets.remove(c.handle);
                     self.start_drain(owner, st, pending); // counted as the device's until it's done
                 }
@@ -511,8 +670,7 @@ impl Core {
 
     /// Removes a connection smoltcp has finished with, without a reset.
     fn remove_quiet(&mut self, id: usize) {
-        let c = self.tcp.conns.remove(id);
-        self.tcp.by_tuple.remove(&c.tuple);
+        let c = self.take(id);
         release(&mut self.tcp.open, c.owner);
         self.sockets.remove(c.handle);
     }
@@ -631,6 +789,57 @@ impl Core {
         let late: Vec<usize> = self.tcp.drains.iter().filter(|(_, d)| now >= d.until).map(|(i, _)| i).collect();
         for did in late {
             self.end_drain(did);
+        }
+        // Parked connections wake for one round, so smoltcp's timers (keep-alive, timeout) run
+        // and a connection they closed is removed.
+        let parked: Vec<usize> = self.tcp.conns.iter().filter(|(_, c)| c.parked).map(|(i, _)| i).collect();
+        for id in parked {
+            self.wake(id);
+        }
+        self.run_stack();
+        self.tcp_shrink();
+    }
+
+    /// Once a second: a buffer four times what the last two seconds' rate needs (200 ms of it)
+    /// goes back down to twice that, and one that moved nothing for two seconds to the smallest;
+    /// its pages go back to the system. Under the grow floor any buffer bigger than its need
+    /// shrinks.
+    /// A connection that moved nothing this second and has nothing in flight is parked.
+    fn tcp_shrink(&mut self) {
+        let s = &self.settings;
+        self.tcp.pending = 0; // a second on, the footprint shows what was written
+        let pressed = sys::available_memory().is_some_and(|a| a < s.grow_floor);
+        let mut quiet_ids = Vec::new();
+        for (id, c) in self.tcp.conns.iter_mut() {
+            let need = [(c.tick[0] + c.prev[0]) / 10, (c.tick[1] + c.prev[1]) / 10];
+            let quiet = c.tick == [0, 0];
+            c.prev = c.tick;
+            c.tick = [0; 2];
+            if c.dead || !matches!(c.phase, Phase::Open) {
+                continue;
+            }
+            let sock = self.sockets.get_mut::<tcp::Socket>(c.handle);
+            if quiet
+                && sock.send_queue() == 0
+                && sock.recv_queue() == 0
+                && matches!(sock.state(), State::Established | State::CloseWait | State::FinWait2)
+            {
+                quiet_ids.push(id);
+            }
+            // need 0: nothing moved for two ticks
+            let (cap, queued) = (sock.recv_capacity(), sock.recv_queue());
+            let want = sized(need[0].max(queued), s.tcp_rx_min, s.tcp_rx);
+            if want < cap && (pressed || need[0] == 0 || want <= cap / 4) {
+                sock.resize_recv(want);
+            }
+            let (cap, queued) = (sock.send_capacity(), sock.send_queue());
+            let want = sized(need[1].max(queued), s.tcp_tx_min, s.tcp_tx);
+            if want < cap && (pressed || need[1] == 0 || want <= cap / 4) {
+                sock.resize_send(want);
+            }
+        }
+        for id in quiet_ids {
+            self.park(id);
         }
     }
 
