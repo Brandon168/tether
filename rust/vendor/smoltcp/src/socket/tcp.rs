@@ -557,6 +557,10 @@ pub struct Socket<'a> {
     /// If this is set, we will not send a SYN|ACK until this is unset.
     #[cfg(feature = "socket-tcp-pause-synack")]
     synack_paused: bool,
+
+    /// TETHER: the receive buffer size the window scale is chosen for, when the buffer starts
+    /// smaller and grows later (set_window_scale_capacity, resize_recv).
+    rx_scale_capacity: usize,
 }
 
 const DEFAULT_MSS: usize = 536;
@@ -634,6 +638,7 @@ impl<'a> Socket<'a> {
 
             #[cfg(feature = "socket-tcp-pause-synack")]
             synack_paused: false,
+            rx_scale_capacity: 0,
         }
     }
 
@@ -760,6 +765,49 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "socket-tcp-pause-synack")]
     pub fn pause_synack(&mut self, pause: bool) {
         self.synack_paused = pause;
+    }
+
+    /// TETHER: chooses the window scale for a receive buffer of up to `capacity` bytes, so it can
+    /// start small and grow (resize_recv) past 64 KB. Call it before the SYN-ACK goes out (in
+    /// Closed or Listen); later the scale is already agreed and this only takes effect at the
+    /// socket's next reset.
+    pub fn set_window_scale_capacity(&mut self, capacity: usize) {
+        #[cfg(not(target_pointer_width = "16"))]
+        if capacity > (1 << 30) {
+            panic!("receiving buffer too large, cannot exceed 1 GiB")
+        }
+        self.rx_scale_capacity = capacity;
+        if matches!(self.state, State::Closed | State::Listen) {
+            let rx_cap_log2 = mem::size_of::<usize>() * 8
+                - core::cmp::max(self.rx_buffer.capacity(), capacity).leading_zeros() as usize;
+            self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        }
+    }
+
+    /// TETHER: gives the receive buffer a new capacity, keeping what it holds and the out-of-order
+    /// data after it. Refused (false) when the data held wouldn't fit, when out-of-order data is
+    /// waiting and the buffer would shrink, or past what the window scale can advertise.
+    #[cfg(feature = "alloc")]
+    pub fn resize_recv(&mut self, capacity: usize) -> bool {
+        if capacity < self.rx_buffer.len()
+            || (capacity < self.rx_buffer.capacity() && !self.assembler.is_empty())
+            || capacity > (u16::MAX as usize) << self.remote_win_shift
+        {
+            return false;
+        }
+        self.rx_buffer.resize(capacity);
+        true
+    }
+
+    /// TETHER: gives the transmit buffer a new capacity, keeping what it holds (sent but not yet
+    /// acknowledged, and not yet sent). Refused (false) when that wouldn't fit.
+    #[cfg(feature = "alloc")]
+    pub fn resize_send(&mut self, capacity: usize) -> bool {
+        if capacity < self.tx_buffer.len() {
+            return false;
+        }
+        self.tx_buffer.resize(capacity);
+        true
     }
 
     /// Return the current window field value, including scaling according to RFC 1323.
@@ -907,8 +955,8 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+        let rx_cap_log2 = mem::size_of::<usize>() * 8
+            - core::cmp::max(self.rx_buffer.capacity(), self.rx_scale_capacity).leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -4544,6 +4592,88 @@ mod test {
             }]
         );
         assert_eq!(s.rx_buffer.dequeue_many(6), &b"abcdef"[..]);
+    }
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn test_resize_recv_keeps_data_and_opens_window() {
+        // TETHER: resize_recv
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 58,
+                ..RECV_TEMPL
+            }]
+        );
+        assert!(!s.resize_recv(4)); // holds 6
+        assert!(s.resize_recv(128));
+        assert_eq!(s.recv_capacity(), 128);
+        // the window doubled: an update goes out at once
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 122,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.rx_buffer.dequeue_many(6), &b"abcdef"[..]);
+        assert!(s.resize_recv(16));
+        assert_eq!(s.recv_capacity(), 16);
+    }
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn test_resize_send_keeps_unacked() {
+        // TETHER: resize_send
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        assert!(!s.resize_send(4));
+        assert!(s.resize_send(256));
+        assert_eq!(s.send_capacity(), 256);
+        assert_eq!(s.send_queue(), 6);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.send_queue(), 0);
+        assert!(s.resize_send(8));
+    }
+
+    #[test]
+    fn test_window_scale_capacity() {
+        // TETHER: a small buffer with the scale of a big one
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        s.set_window_scale_capacity(128 << 10);
+        assert_eq!(s.remote_win_shift, 0); // already agreed
+        s.reset();
+        assert_eq!(s.remote_win_shift, 2);
     }
 
     #[test]

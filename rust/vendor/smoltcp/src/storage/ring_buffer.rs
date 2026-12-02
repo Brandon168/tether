@@ -56,6 +56,26 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.storage.len()
     }
 
+    /// TETHER: gives the buffer new storage of another capacity, keeping its contents at the same
+    /// offsets from the read position: what it holds, and after that what lies in the free space
+    /// up to the smaller capacity (a TCP receive buffer's out-of-order data). The caller makes
+    /// sure nothing it needs lies past the new capacity; the length is cut to it.
+    #[cfg(feature = "alloc")]
+    pub fn resize(&mut self, capacity: usize)
+    where
+        T: Copy + Default,
+    {
+        let old = self.capacity();
+        let keep = cmp::min(old, capacity);
+        let mut v = alloc::vec![T::default(); capacity];
+        let first = cmp::min(keep, old - self.read_at);
+        v[..first].copy_from_slice(&self.storage[self.read_at..self.read_at + first]);
+        v[first..keep].copy_from_slice(&self.storage[..keep - first]);
+        self.storage = ManagedSlice::Owned(v);
+        self.read_at = 0;
+        self.length = cmp::min(self.length, capacity);
+    }
+
     /// Clear the ring buffer, and reset every element.
     pub fn reset(&mut self)
     where
@@ -410,6 +430,26 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn test_resize_keeps_contents_and_free_space() {
+        let mut ring = RingBuffer::new(alloc::vec![0u8; 8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"), 6);
+        assert_eq!(ring.dequeue_many(4), b"abcd");
+        assert_eq!(ring.enqueue_slice(b"ghij"), 4); // wraps: holds "efghij"
+        ring.write_unallocated(0, b"kl"); // out-of-order data after it
+        ring.resize(16);
+        assert_eq!(ring.capacity(), 16);
+        assert_eq!(ring.len(), 6);
+        assert_eq!(ring.get_unallocated(0, 2), b"kl");
+        let mut out = [0u8; 6];
+        assert_eq!(ring.read_allocated(0, &mut out), 6);
+        assert_eq!(&out, b"efghij");
+        ring.resize(6);
+        assert_eq!(ring.len(), 6);
+        assert_eq!(ring.dequeue_many(6), b"efghij");
+    }
 
     #[test]
     fn test_buffer_length_changes() {
