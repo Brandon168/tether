@@ -357,6 +357,16 @@ final class Model: ObservableObject {
         wake()
     }
 
+    /// Puts the VPN configuration back as the enabled, on-demand one. iOS keeps one VPN configuration
+    /// enabled: another app's VPN starting turns this one off, on-demand with it, and nothing turns
+    /// it back on by itself. Called when Tether comes on screen, for tether://on and by Start Tether;
+    /// `turnOn` saves only when the configuration is off or changed. A Stop and the battery guard hold.
+    func rearmVPN() {
+        guard vpnMode, !stopped, !batteryGuard.holding else { return }
+        let vpn = servers.vpn
+        Task { await vpn.turnOn() }
+    }
+
     /// The VPN extension's memory and CPU, from its last sample (patch 0027): what iOS ends it on
     /// (about 50 MB) and what it costs the battery. Nil outside VPN mode or without a sample.
     var extensionFigures: String? {
@@ -603,6 +613,7 @@ final class Model: ObservableObject {
         }
         observe(UIApplication.didBecomeActiveNotification) { model in
             model.checkBattery()
+            model.rearmVPN() // another app's VPN may have taken the one enabled slot since launch
             model.session.cameOnScreen()
             model.startSampler() // samples at once, then every second again
         }

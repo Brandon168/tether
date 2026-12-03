@@ -65,6 +65,10 @@ targets:
       path: Sources/Info.plist
       properties:
         UIBackgroundModes: [audio]
+        # tether://on puts the VPN configuration back after another app's VPN paused it.
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes: [tether]
         TetherAppGroup: $(TETHER_APP_GROUP)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)

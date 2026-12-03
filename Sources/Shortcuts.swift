@@ -15,6 +15,7 @@ struct StartTetherIntent: AppIntent {
         let model = Model.shared
         let wasStopped = model.stopped
         if wasStopped { model.startAll() } // a Stop holds until Start, this one included (patch 0026)
+        else { model.rearmVPN() } // another app's VPN may have turned this one's configuration off
         let keptAlive = model.wake()
         let state = model.shortcutState()
         // The battery guard stopped the sound on purpose, which isn't Tether failing to keep running.
