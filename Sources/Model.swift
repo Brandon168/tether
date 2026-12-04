@@ -454,7 +454,7 @@ final class Model: ObservableObject {
         #else
         let secrets: SecretStore = KeychainSecrets()
         #endif
-        let vpn = UserDefaults.standard.bool(forKey: "vpnMode") && ExtensionServer.available
+        let vpn = ExtensionServer.available && VPNDefault.startsInVPN(domain: Bundle.main.bundleIdentifier ?? "")
         WireGuardServer.setCellularOnly(WiFiMode.on)
         vpnMode = vpn
         servers = ServerSwitch(app: WireGuardServer(), vpn: ExtensionServer(log: Self.append), useVPN: vpn)

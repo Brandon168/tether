@@ -12,9 +12,11 @@ read, cherry-pick or drop them one by one. Upstream's README follows below.
 
 - **VPN mode: the server in a packet-tunnel extension** ([upstream #36](https://github.com/viktor-svirsky/tether/issues/36);
   patches 0005, 0006, 0008-0010, 0024-0028, 0033). iOS keeps a VPN extension running, so sharing
-  survives the app being suspended or force-quit, without the silent-audio keep-alive. Settings
-  opens with a VPN / App choice; App is upstream's mode. VPN mode can be armed only on your home
-  Wi-Fi networks (on-demand rules), with Stop/Start and Start/Stop Tether shortcuts.
+  survives the app being suspended or force-quit, without the silent-audio keep-alive. A fresh
+  install starts in VPN, the first choice under Keep running with. App is upstream's mode and stays
+  selectable; an install from before this default keeps its mode. With no home Wi-Fi set, VPN mode
+  is armed everywhere until Stop, so Personal Hotspot works with no home network; with home networks
+  set, it's armed only on those (on-demand rules). Stop/Start and Start/Stop Tether shortcuts.
 - **Rust core in the extension** (rust/). A second implementation of the WireGuard server
   (boringtun + a vendored smoltcp) behind the same C API, so the extension has no Go runtime: about
   5-6 MB footprint under load instead of about 20 MB, and about 40% CPU instead of 65-107% at the
