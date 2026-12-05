@@ -13,10 +13,11 @@ import Foundation
   private let beats: ProbeBeats
   private let isBlank: @MainActor @Sendable () -> Bool
 
-  public init(outbox: MetricsOutbox, gate: ProbeGate, beats: ProbeBeats = ProbeBeats(), isBlank: @escaping @MainActor @Sendable () -> Bool) {
+  /// `beats` is built in the body: a default argument runs outside the main actor, which Swift 5 mode rejects (Tether's build).
+  public init(outbox: MetricsOutbox, gate: ProbeGate, beats: ProbeBeats? = nil, isBlank: @escaping @MainActor @Sendable () -> Bool) {
     self.outbox = outbox
     self.gate = gate
-    self.beats = beats
+    self.beats = beats ?? ProbeBeats()
     self.isBlank = isBlank
   }
 
