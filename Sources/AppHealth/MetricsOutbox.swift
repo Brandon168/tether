@@ -24,7 +24,7 @@ public struct AppBuildInfo: Sendable, Equatable {
 }
 
 /// The app's build key (#1304): a send-only secret for this app's uploads and the server they go to, put in Info.plist at build time
-/// (`AppHealthKey`, 64 hex; `AppHealthServer`, an http(s) URL) and never committed. The server takes it on its upload route only, for
+/// (`AppHealthKey`, 64 hex; `AppHealthServer`, an HTTP(S) URL with a hostname) and never committed. The server takes it on its upload route only, for
 /// this app only, keyed by the install's random id. With it a phone reports with no step by a person; without it (nil), only a handed
 /// token sends.
 public struct BuildKey: Sendable, Equatable {
@@ -39,7 +39,9 @@ public struct BuildKey: Sendable, Equatable {
   /// The key in `info`, or nil when it is missing or malformed.
   public static func from(_ info: [String: Any]?) -> BuildKey? {
     guard let key = info?["AppHealthKey"] as? String, key.count == 64, key.allSatisfy({ $0.isHexDigit }),
-          let raw = info?["AppHealthServer"] as? String, let server = URL(string: raw), ["https", "http"].contains(server.scheme ?? "") else { return nil }
+          let raw = info?["AppHealthServer"] as? String, let server = URL(string: raw),
+          ["https", "http"].contains(server.scheme?.lowercased() ?? ""),
+          let host = server.host(), !host.isEmpty else { return nil }
     return BuildKey(server: server, key: key)
   }
 
@@ -148,14 +150,16 @@ public actor MetricsOutbox {
     await flush()
   }
 
-  /// One pass over the saved files, oldest first, until one is not taken. A handed token the server refuses (401) is dropped for this
-  /// run when the build has a key, and the pass goes on with the key.
+  /// Sends the saved files oldest first. After a handed token gets a 401, retry with a changed handoff or fall back to the build key.
   public func flush() async {
     guard !flushing else { return }
     flushing = true
     defer { flushing = false }
     while let c = credential() {
-      guard await pass(c) == 401, c.install == nil, buildKey != nil else { return }
+      guard await pass(c) == 401, c.install == nil else { return }
+      // A handoff can replace the credential while the upload awaits its response.
+      guard server == c.server, token == c.bearer else { continue }
+      guard buildKey != nil else { return }
       log?("metrics: the handed token was refused; the build key sends from here")
       token = nil
     }
