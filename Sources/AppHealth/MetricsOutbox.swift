@@ -26,11 +26,11 @@ public struct AppBuildInfo: Sendable, Equatable {
 /// The app's upload outbox (PROTOCOL.md "Field metrics"; the Sev app's FieldMetrics.swift, lifted). Every MetricKit payload and probe
 /// diagnostic is saved at once as its upload body `{ kind, id, app, payload }` in `directory`, tagged with this build, and sent with
 /// `POST <server>/v1/app/metrics` on the app's token. A file goes once the server takes it (2xx) or refuses its shape (400: the
-/// phone drops it); anything else (offline, 401, 404, 5xx) keeps it for the next pass. The newest `keep` files are kept.
+/// phone drops it), answered by the server's own host; anything else (offline, a redirect, 401, 404, 5xx) keeps it for the next pass. The newest `keep` files are kept.
 /// Only the app's own server ever sees them. The transport is injected, so the outbox is tested without a network.
 public actor MetricsOutbox {
-  /// Sends one request and returns its HTTP status (0 when there was none).
-  public typealias Transport = @Sendable (URLRequest) async throws -> Int
+  /// Sends one request and returns its HTTP status (0 when there was none) and the URL that answered (the response's own URL).
+  public typealias Transport = @Sendable (URLRequest) async throws -> (status: Int, url: URL?)
 
   /// A phone that can't reach the server for weeks keeps the newest this many (about two months of daily payloads).
   public static let keep = 60
@@ -49,11 +49,22 @@ public actor MetricsOutbox {
     self.transport = transport
   }
 
-  /// The default transport: URLSession, no cache, 30 s.
-  public static let urlSessionTransport: Transport = { request in
-    let (_, response) = try await URLSession.shared.data(for: request)
-    return (response as? HTTPURLResponse)?.statusCode ?? 0
+  /// Whether one upload is done with: the server took it (2xx) or refused its shape (400), and the answer came from the request's own
+  /// host. A 3xx, or a 200 from somewhere else, is not the server: off the home network Cloudflare Access answers a POST without its
+  /// cookie with a 302 to its sign-in page, which answers 200, and counting that would throw every saved report away.
+  public static func taken(status: Int, request: URL?, response: URL?) -> Bool {
+    guard (200..<300).contains(status) || status == 400 else { return false }
+    guard let want = request?.host?.lowercased(), let got = response?.host?.lowercased() else { return false }
+    return want == got
   }
+
+  /// The default transport: its own URLSession that never follows a redirect (a 3xx comes back as the answer), no cache, 30 s.
+  public static let urlSessionTransport: Transport = { request in
+    let (_, response) = try await noRedirectSession.data(for: request)
+    return ((response as? HTTPURLResponse)?.statusCode ?? 0, response.url)
+  }
+
+  private static let noRedirectSession = URLSession(configuration: .default, delegate: NoRedirects(), delegateQueue: nil)
 
   /// Writes one payload as its upload body. `json` is what MetricKit (or the probe) gave, spliced in as the payload; not an object: dropped.
   public func save(kind: String, json: Data) {
@@ -101,9 +112,17 @@ public actor MetricsOutbox {
       r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
       r.setValue("application/json", forHTTPHeaderField: "Content-Type")
       r.httpBody = body
-      let status = try? await transport(r)
-      guard let status, (200..<300).contains(status) || status == 400 else { return } // the rest wait too: the server isn't there
+      let answer = try? await transport(r)
+      guard let answer, Self.taken(status: answer.status, request: r.url, response: answer.url) else { return } // the rest wait too: the server isn't there
       try? fm.removeItem(at: f)
     }
+  }
+}
+
+/// Refuses every redirect, so the 3xx itself is the task's answer.
+private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                  newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+    completionHandler(nil)
   }
 }
