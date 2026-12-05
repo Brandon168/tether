@@ -23,9 +23,34 @@ public struct AppBuildInfo: Sendable, Equatable {
   var wire: [String: String] { ["version": version, "build": build] }
 }
 
+/// The app's build key (#1304): a send-only secret for this app's uploads and the server they go to, put in Info.plist at build time
+/// (`AppHealthKey`, 64 hex; `AppHealthServer`, an http(s) URL) and never committed. The server takes it on its upload route only, for
+/// this app only, keyed by the install's random id. With it a phone reports with no step by a person; without it (nil), only a handed
+/// token sends.
+public struct BuildKey: Sendable, Equatable {
+  public let server: URL
+  public let key: String
+
+  public init(server: URL, key: String) {
+    self.server = server
+    self.key = key
+  }
+
+  /// The key in `info`, or nil when it is missing or malformed.
+  public static func from(_ info: [String: Any]?) -> BuildKey? {
+    guard let key = info?["AppHealthKey"] as? String, key.count == 64, key.allSatisfy({ $0.isHexDigit }),
+          let raw = info?["AppHealthServer"] as? String, let server = URL(string: raw), ["https", "http"].contains(server.scheme ?? "") else { return nil }
+    return BuildKey(server: server, key: key)
+  }
+
+  /// The running app's key, from its bundle.
+  public static var bundle: BuildKey? { from(Bundle.main.infoDictionary) }
+}
+
 /// The app's upload outbox (PROTOCOL.md "Field metrics"; the Sev app's FieldMetrics.swift, lifted). Every MetricKit payload and probe
 /// diagnostic is saved at once as its upload body `{ kind, id, app, payload }` in `directory`, tagged with this build, and sent with
-/// `POST <server>/v1/app/metrics` on the app's token. A file goes once the server takes it (2xx) or refuses its shape (400: the
+/// `POST <server>/v1/app/metrics` on a token a companion app handed over, else on the app's build key (BuildKey) with the install's
+/// random id (`X-Sev-Install`; made once, kept in `directory`); a handed token the server refuses (401) gives way to the key. A file goes once the server takes it (2xx) or refuses its shape (400: the
 /// phone drops it), answered by the server's own host; anything else (offline, a redirect, 401, 404, 5xx) keeps it for the next pass. The newest `keep` files are kept.
 /// Only the app's own server ever sees them. The transport is injected, so the outbox is tested without a network.
 public actor MetricsOutbox {
@@ -35,22 +60,47 @@ public actor MetricsOutbox {
   /// A phone that can't reach the server for weeks keeps the newest this many (about two months of daily payloads).
   public static let keep = 60
   public static let path = "v1/app/metrics"
+  public static let installHeader = "X-Sev-Install"
 
   private let directory: URL
   private let app: AppBuildInfo
   private let transport: Transport
   private let log: (@Sendable (String) -> Void)?
+  private let buildKey: BuildKey?
   private var server: URL?
   private var token: String?
   private var flushing = false
 
-  /// `log` hears a failed save and an upload that was not taken (the Sev app's Logger); nil: silent.
-  public init(directory: URL, app: AppBuildInfo = .current, transport: @escaping Transport = MetricsOutbox.urlSessionTransport,
-              log: (@Sendable (String) -> Void)? = nil) {
+  /// `log` hears a failed save and an upload that was not taken (the Sev app's Logger); nil: silent. `buildKey`: the bundle's, if any.
+  public init(directory: URL, app: AppBuildInfo = .current, buildKey: BuildKey? = BuildKey.bundle,
+              transport: @escaping Transport = MetricsOutbox.urlSessionTransport, log: (@Sendable (String) -> Void)? = nil) {
     self.directory = directory
     self.app = app
     self.transport = transport
     self.log = log
+    self.buildKey = buildKey
+  }
+
+  /// This install's random id: made once and kept in the outbox's directory (the app's own container); nil if it can't be kept.
+  func installID() -> String? {
+    let file = directory.appending(path: "install-id")
+    if let raw = try? String(contentsOf: file, encoding: .utf8), raw.count == 36, UUID(uuidString: raw) != nil { return raw }
+    let id = UUID().uuidString
+    do {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      try Data(id.utf8).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+      return id
+    } catch {
+      log?("metrics: couldn't keep the install id: \(error.localizedDescription)")
+      return nil
+    }
+  }
+
+  /// Where and how a pass sends: the handed token first, else the build key with the install id.
+  private func credential() -> (server: URL, bearer: String, install: String?)? {
+    if let server, let token { return (server, token, nil) }
+    if let buildKey, let id = installID() { return (buildKey.server, buildKey.key, id) }
+    return nil
   }
 
   /// Whether one upload is done with: the server took it (2xx) or refused its shape (400), and the answer came from the request's own
@@ -91,18 +141,28 @@ public actor MetricsOutbox {
     }
   }
 
-  /// The server and the token to send with (nil token: nothing goes), then one pass.
+  /// The server and the token a companion app handed over (nil token: only the build key sends, if the build has one), then one pass.
   public func connected(server: URL, token: String?) async {
     self.server = server
     self.token = token
     await flush()
   }
 
-  /// One pass over the saved files, oldest first, until one is not taken.
+  /// One pass over the saved files, oldest first, until one is not taken. A handed token the server refuses (401) is dropped for this
+  /// run when the build has a key, and the pass goes on with the key.
   public func flush() async {
-    guard !flushing, let server, let token else { return }
+    guard !flushing else { return }
     flushing = true
     defer { flushing = false }
+    while let c = credential() {
+      guard await pass(c) == 401, c.install == nil, buildKey != nil else { return }
+      log?("metrics: the handed token was refused; the build key sends from here")
+      token = nil
+    }
+  }
+
+  /// Sends the files in order; the status that stopped it (0: offline), or nil when every file was taken.
+  private func pass(_ c: (server: URL, bearer: String, install: String?)) async -> Int? {
     let fm = FileManager.default
     var files = ((try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
       .filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -112,18 +172,20 @@ public actor MetricsOutbox {
     }
     for f in files {
       guard let body = try? Data(contentsOf: f) else { try? fm.removeItem(at: f); continue }
-      var r = URLRequest(url: server.appending(path: Self.path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+      var r = URLRequest(url: c.server.appending(path: Self.path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
       r.httpMethod = "POST"
-      r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      r.setValue("Bearer \(c.bearer)", forHTTPHeaderField: "Authorization")
+      if let install = c.install { r.setValue(install, forHTTPHeaderField: Self.installHeader) }
       r.setValue("application/json", forHTTPHeaderField: "Content-Type")
       r.httpBody = body
       let answer = try? await transport(r)
       guard let answer, Self.taken(status: answer.status, request: r.url, response: answer.url) else {
         log?("metrics: upload not taken (\(answer.map { "HTTP \($0.status)" } ?? "offline")); kept for the next connect")
-        return // the rest wait too: the server or the network isn't there
+        return answer?.status ?? 0 // the rest wait too: the server or the network isn't there
       }
       try? fm.removeItem(at: f)
     }
+    return nil
   }
 }
 

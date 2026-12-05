@@ -3,7 +3,8 @@ import Foundation
 /// Field health for Tether (#1252; the kit is Sources/AppHealth). A companion app hands this app a metrics-only token by URL:
 /// `tether://metrics?token=…&server=…`. The token goes to the Keychain (KeychainSecrets, its own item) and the server to the
 /// preferences. From then on MetricKit's crash, hang and diagnostic reports go to that server, on that token and nothing else.
-/// Until a handoff, nothing leaves the phone: the reports wait in the outbox (the newest MetricsOutbox.keep).
+/// Without a handoff the build's own key sends (AppHealthKey in Info.plist, #1304), so a phone reports with no tap; a handed
+/// token goes first while sevd still takes it.
 @MainActor enum MetricsHandoff {
     private static let serverKey = "metricsServer"
     private static let secret = KeychainSecrets(service: "tether.metrics")
