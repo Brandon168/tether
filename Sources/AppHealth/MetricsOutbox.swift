@@ -39,14 +39,18 @@ public actor MetricsOutbox {
   private let directory: URL
   private let app: AppBuildInfo
   private let transport: Transport
+  private let log: (@Sendable (String) -> Void)?
   private var server: URL?
   private var token: String?
   private var flushing = false
 
-  public init(directory: URL, app: AppBuildInfo = .current, transport: @escaping Transport = MetricsOutbox.urlSessionTransport) {
+  /// `log` hears a failed save and an upload that was not taken (the Sev app's Logger); nil: silent.
+  public init(directory: URL, app: AppBuildInfo = .current, transport: @escaping Transport = MetricsOutbox.urlSessionTransport,
+              log: (@Sendable (String) -> Void)? = nil) {
     self.directory = directory
     self.app = app
     self.transport = transport
+    self.log = log
   }
 
   /// Whether one upload is done with: the server took it (2xx) or refused its shape (400), and the answer came from the request's own
@@ -83,6 +87,7 @@ public actor MetricsOutbox {
       try Data(body).write(to: directory.appending(path: name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     } catch {
       // A save that fails loses that one payload and nothing else; the app keeps running.
+      log?("metrics: couldn't save a \(kind) payload: \(error.localizedDescription)")
     }
   }
 
@@ -113,7 +118,10 @@ public actor MetricsOutbox {
       r.setValue("application/json", forHTTPHeaderField: "Content-Type")
       r.httpBody = body
       let answer = try? await transport(r)
-      guard let answer, Self.taken(status: answer.status, request: r.url, response: answer.url) else { return } // the rest wait too: the server isn't there
+      guard let answer, Self.taken(status: answer.status, request: r.url, response: answer.url) else {
+        log?("metrics: upload not taken (\(answer.map { "HTTP \($0.status)" } ?? "offline")); kept for the next connect")
+        return // the rest wait too: the server or the network isn't there
+      }
       try? fm.removeItem(at: f)
     }
   }
