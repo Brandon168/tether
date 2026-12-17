@@ -1757,8 +1757,17 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
+        // TETHER: resize_recv may shrink rx_buffer below the previously advertised
+        // remote_last_win; clamp window_end to the buffer's actual free space so
+        // write_unallocated / enqueue_unallocated never overflow it.
+        let buffer_end = window_start + self.rx_buffer.window();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
+            let advertised = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+            if advertised < window_start {
+                window_start
+            } else {
+                advertised.min(buffer_end)
+            }
         } else {
             window_start
         };
@@ -1918,8 +1927,9 @@ impl<'a> Socket<'a> {
         control = control.quash_psh();
 
         // If a FIN is received at the end of the current segment, but
-        // we have a hole in the assembler before the current segment, disregard this FIN.
-        if control == TcpControl::Fin && window_start < segment_start {
+        // we have a hole in the assembler before the current segment,
+        // or the segment was truncated at window_end, disregard this FIN.
+        if control == TcpControl::Fin && (window_start < segment_start || segment_end > window_end) {
             tcp_trace!(
                 "ignoring FIN because we don't have full data yet. window_start={} segment_start={}",
                 window_start,

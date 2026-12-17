@@ -865,3 +865,182 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use smoltcp::iface::{Config, Interface, SocketSet};
+    use smoltcp::socket::tcp;
+    use smoltcp::time::Instant as SmolInstant;
+    use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr};
+    use std::collections::VecDeque;
+
+    use crate::core::VDev;
+
+    fn make_tcp_ipv4(src: Ipv4Address, sport: u16, dst: Ipv4Address, dport: u16, seq: u32, ack: Option<u32>, control: TcpControl, payload: &[u8]) -> Vec<u8> {
+        let tcp_repr = TcpRepr {
+            src_port: sport,
+            dst_port: dport,
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|a| smoltcp::wire::TcpSeqNumber(a as i32)),
+            window_len: 65535,
+            window_scale: Some(2),
+            max_seg_size: Some(1380),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_repr.buffer_len()];
+        let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
+        ip_repr.emit(&mut ip_pkt, &smoltcp::phy::ChecksumCapabilities::default());
+        let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+        tcp_repr.emit(&mut tcp_pkt, &IpAddress::Ipv4(src), &IpAddress::Ipv4(dst), &smoltcp::phy::ChecksumCapabilities::default());
+        buf
+    }
+
+    /// Reproduces the release-mode panic in smoltcp::storage::RingBuffer::enqueue_unallocated
+    /// when a connection's rx_buffer grows (advertising a larger window), shrinks back to 4 KB
+    /// after going idle, and the peer sends a burst larger than 4 KB within the previously
+    /// advertised window.
+    #[test]
+    fn resize_recv_shrink_does_not_panic_on_in_flight_burst() {
+        let mut dev = VDev { rx: VecDeque::new(), tx: VecDeque::new() };
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = 42;
+        let mut iface = Interface::new(config, &mut dev, SmolInstant::from_millis(0));
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 7, 0, 1)), 24));
+        });
+        iface.set_any_ip(true);
+        let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 7, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 8192]),
+        );
+        sock.set_window_scale_capacity(128 << 10);
+        let local = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(198, 51, 100, 1)), 443);
+        let remote_ip = Ipv4Address::new(10, 7, 0, 3);
+        let local_ip = Ipv4Address::new(198, 51, 100, 1);
+        sock.listen(local).unwrap();
+        let h = sockets.add(sock);
+
+        // 1. Handshake: SYN -> SYN-ACK -> ACK
+        dev.rx.push_back(make_tcp_ipv4(remote_ip, 50000, local_ip, 443, 1000, None, TcpControl::Syn, &[]));
+        iface.poll(SmolInstant::from_millis(1), &mut dev, &mut sockets);
+        let synack_raw = dev.tx.pop_front().expect("SYN-ACK");
+        let ip_pkt = Ipv4Packet::new_checked(&synack_raw).unwrap();
+        let tcp_pkt = TcpPacket::new_checked(ip_pkt.payload()).unwrap();
+        let server_seq = tcp_pkt.seq_number().0 as u32;
+
+        dev.rx.push_back(make_tcp_ipv4(remote_ip, 50000, local_ip, 443, 1001, Some(server_seq + 1), TcpControl::None, &[]));
+        iface.poll(SmolInstant::from_millis(2), &mut dev, &mut sockets);
+        assert_eq!(sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
+
+        // 2. Grow rx_buffer to 16 KB and let smoltcp advertise the 16 KB window.
+        assert!(sockets.get_mut::<tcp::Socket>(h).resize_recv(16384));
+        iface.poll(SmolInstant::from_millis(3), &mut dev, &mut sockets);
+        dev.tx.clear();
+
+        // 3. Shrink rx_buffer back to 4 KB (as tcp_shrink does after 2s idle).
+        assert!(sockets.get_mut::<tcp::Socket>(h).resize_recv(4096));
+
+        // 4. Peer sends 5 x 1300 bytes = 6500 bytes (within the previously advertised 16 KB window,
+        //    but exceeding the shrunk 4096-byte rx_buffer) before pump_all drains rx_buffer.
+        let payload = vec![0xAB; 1300];
+        for i in 0..5u32 {
+            dev.rx.push_back(make_tcp_ipv4(
+                remote_ip,
+                50000,
+                local_ip,
+                443,
+                1001 + i * 1300,
+                Some(server_seq + 1),
+                TcpControl::None,
+                &payload,
+            ));
+        }
+        // Before the fix, this panics in RingBuffer::enqueue_unallocated (assert!(count <= self.window())).
+        iface.poll(SmolInstant::from_millis(4), &mut dev, &mut sockets);
+        assert!(sockets.get::<tcp::Socket>(h).recv_queue() <= 4096);
+    }
+
+    #[test]
+    fn truncated_fin_after_recv_shrink_waits_for_tail() {
+        let mut dev = VDev { rx: VecDeque::new(), tx: VecDeque::new() };
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = 43;
+        let mut iface = Interface::new(config, &mut dev, SmolInstant::from_millis(0));
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 7, 0, 1)), 24));
+        });
+        iface.set_any_ip(true);
+        let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 7, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 8192]),
+        );
+        sock.set_window_scale_capacity(128 << 10);
+        let local = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(198, 51, 100, 1)), 443);
+        let remote_ip = Ipv4Address::new(10, 7, 0, 3);
+        let local_ip = Ipv4Address::new(198, 51, 100, 1);
+        sock.listen(local).unwrap();
+        let h = sockets.add(sock);
+
+        dev.rx.push_back(make_tcp_ipv4(remote_ip, 50001, local_ip, 443, 2000, None, TcpControl::Syn, &[]));
+        iface.poll(SmolInstant::from_millis(1), &mut dev, &mut sockets);
+        let synack_raw = dev.tx.pop_front().expect("SYN-ACK");
+        let ip_pkt = Ipv4Packet::new_checked(&synack_raw).unwrap();
+        let tcp_pkt = TcpPacket::new_checked(ip_pkt.payload()).unwrap();
+        let server_seq = tcp_pkt.seq_number().0 as u32;
+
+        dev.rx.push_back(make_tcp_ipv4(remote_ip, 50001, local_ip, 443, 2001, Some(server_seq + 1), TcpControl::None, &[]));
+        iface.poll(SmolInstant::from_millis(2), &mut dev, &mut sockets);
+
+        assert!(sockets.get_mut::<tcp::Socket>(h).resize_recv(16384));
+        iface.poll(SmolInstant::from_millis(3), &mut dev, &mut sockets);
+        dev.tx.clear();
+        assert!(sockets.get_mut::<tcp::Socket>(h).resize_recv(4096));
+
+        // 3 * 1300 = 3900 bytes fill most of the 4096-byte buffer; the 4th segment carries 1300 bytes + FIN,
+        // so only 196 bytes fit and FIN lies past window_end.
+        let payload = vec![0xCD; 1300];
+        for i in 0..3u32 {
+            dev.rx.push_back(make_tcp_ipv4(
+                remote_ip, 50001, local_ip, 443, 2001 + i * 1300, Some(server_seq + 1), TcpControl::None, &payload,
+            ));
+        }
+        dev.rx.push_back(make_tcp_ipv4(
+            remote_ip, 50001, local_ip, 443, 2001 + 3 * 1300, Some(server_seq + 1), TcpControl::Fin, &payload,
+        ));
+        iface.poll(SmolInstant::from_millis(4), &mut dev, &mut sockets);
+        let sock = sockets.get_mut::<tcp::Socket>(h);
+        assert_eq!(sock.recv_queue(), 4096);
+        assert_eq!(sock.state(), tcp::State::Established);
+
+        // Drain the buffer and let smoltcp emit its window update ACK (as pump_all -> run_stack does),
+        // then deliver the retransmitted tail + FIN; now FIN should be accepted.
+        let mut drained = vec![0u8; 4096];
+        assert_eq!(sock.recv_slice(&mut drained).unwrap(), 4096);
+        iface.poll(SmolInstant::from_millis(5), &mut dev, &mut sockets);
+        let tail = vec![0xCD; 5200 - 4096];
+        dev.rx.push_back(make_tcp_ipv4(
+            remote_ip, 50001, local_ip, 443, 2001 + 4096, Some(server_seq + 1), TcpControl::Fin, &tail,
+        ));
+        iface.poll(SmolInstant::from_millis(6), &mut dev, &mut sockets);
+        let sock = sockets.get::<tcp::Socket>(h);
+        assert_eq!(sock.recv_queue(), tail.len());
+        assert_eq!(sock.state(), tcp::State::CloseWait);
+    }
+}
