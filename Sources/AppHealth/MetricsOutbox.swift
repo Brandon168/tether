@@ -123,10 +123,14 @@ public actor MetricsOutbox {
   private static let noRedirectSession = URLSession(configuration: .default, delegate: NoRedirects(), delegateQueue: nil)
 
   /// Writes one payload as its upload body. `json` is what MetricKit (or the probe) gave, spliced in as the payload; not an object: dropped.
-  public func save(kind: String, json: Data) {
+  /// `crumb` (the Sev app's, #1489): a small string map beside it, `{kind, id, app, crumb, payload}`, naming the stage a launch died
+  /// at. The server keeps an unknown top-level field out of its record, so an older one takes the upload as it always did.
+  public func save(kind: String, json: Data, crumb: [String: String] = [:]) {
     guard json.first == UInt8(ascii: "{") else { return }
     let id = UUID().uuidString
-    guard let head = try? JSONSerialization.data(withJSONObject: ["kind": kind, "id": id, "app": app.wire] as [String: Any], options: [.sortedKeys]),
+    var headJSON: [String: Any] = ["kind": kind, "id": id, "app": app.wire]
+    if !crumb.isEmpty { headJSON["crumb"] = crumb }
+    guard let head = try? JSONSerialization.data(withJSONObject: headJSON, options: [.sortedKeys]),
           head.last == UInt8(ascii: "}") else { return }
     var body = head.dropLast()
     body.append(contentsOf: Array(",\"payload\":".utf8))
