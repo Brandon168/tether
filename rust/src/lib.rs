@@ -62,6 +62,9 @@ pub unsafe extern "C" fn TetherWGStart(host: *const c_char, port: c_int, private
     if host.is_null() || private_key.is_null() {
         return cstring("no address or key".into());
     }
+    let Ok(port) = u16::try_from(port) else {
+        return cstring(format!("invalid port: {port}"));
+    };
     let host = unsafe { CStr::from_ptr(host) }.to_string_lossy().into_owned();
     let mut key = [0u8; 32];
     key.copy_from_slice(unsafe { std::slice::from_raw_parts(private_key, 32) });
@@ -76,7 +79,7 @@ pub unsafe extern "C" fn TetherWGStart(host: *const c_char, port: c_int, private
             Err(e) => return cstring(format!("ParseAddr({:?}): {e}", h.trim())),
         }
     }
-    match Server::start(hosts, port as u16, key, Settings::current()) {
+    match Server::start(hosts, port, key, Settings::current()) {
         Ok(s) => {
             *guard = Some(s);
             std::ptr::null_mut()
@@ -99,6 +102,9 @@ pub extern "C" fn TetherWGStop() {
 /// keys points at count*32 bytes, addresses is a C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn TetherWGSetPeers(keys: *const u8, addresses: *const c_char, count: c_int) -> *mut c_char {
+    if count < 0 {
+        return cstring(format!("invalid peer count: {count}"));
+    }
     if count > 0 && (keys.is_null() || addresses.is_null()) {
         return cstring("no keys or addresses".into());
     }
@@ -211,4 +217,24 @@ pub unsafe extern "C" fn TetherWGFree(p: *mut c_char) {
 /// For the test server: TetherWGUseExtensionLimits without the C ABI.
 pub fn core_extension_limits() {
     TetherWGUseExtensionLimits();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_rejects_invalid_port_and_negative_peer_count() {
+        let host = CString::new("127.0.0.1").unwrap();
+        let key = [1u8; 32];
+        for bad_port in [-1, 65536] {
+            let err = unsafe { TetherWGStart(host.as_ptr(), bad_port, key.as_ptr()) };
+            assert!(!err.is_null());
+            unsafe { TetherWGFree(err) };
+        }
+        let empty = CString::new("").unwrap();
+        let err = unsafe { TetherWGSetPeers(std::ptr::null(), empty.as_ptr(), -1) };
+        assert!(!err.is_null());
+        unsafe { TetherWGFree(err) };
+    }
 }

@@ -167,6 +167,9 @@ impl Server {
         if hosts.is_empty() {
             return Err("no address to listen on".into());
         }
+        if hosts.len() > 8 {
+            return Err(format!("too many listen addresses: {} (max 8)", hosts.len()));
+        }
         let poll = Poll::new().map_err(|e| e.to_string())?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER).map_err(|e| e.to_string())?);
         let mut wg = Vec::new();
@@ -652,7 +655,7 @@ impl Core {
                 TunnResult::WriteToNetwork(b) => {
                     // A cookie reply (type 3) answers an unauthenticated packet under load, so it
                     // doesn't move the device's endpoint.
-                    if first && b[0] != 3 {
+                    if first && b.first() != Some(&3) {
                         peer.rx += len as u64;
                         peer.endpoint = Some((from, via));
                     }
@@ -714,9 +717,9 @@ impl Core {
                 return;
             }
         }
-        match p[0] >> 4 {
-            4 => self.ipv4(addr, p),
-            6 => self.ipv6(p),
+        match p.first().map(|b| b >> 4) {
+            Some(4) => self.ipv4(addr, p),
+            Some(6) => self.ipv6(p),
             _ => {}
         }
     }
@@ -742,6 +745,9 @@ impl Core {
         };
         let total = u16::from_be_bytes([p[2], p[3]]) as usize;
         let ihl = ((p[0] & 0xf) as usize) * 4;
+        if ihl < 20 || total < ihl || total > p.len() {
+            return;
+        }
         let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
         let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
         match p[9] {

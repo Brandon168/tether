@@ -72,7 +72,9 @@ enum ExtensionChannel {
 
     /// `handler` runs on the main queue. Call this on the main queue, once per name.
     static func observe(_ name: String, _ handler: @escaping () -> Void) {
+        let alreadyRegistered = handlers[name] != nil
         handlers[name] = handler
+        guard !alreadyRegistered else { return }
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, name, _, _ in
             guard let name = name?.rawValue as String? else { return }
             DispatchQueue.main.async { ExtensionChannel.handlers[name]?() }

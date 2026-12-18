@@ -170,6 +170,7 @@ struct Pending {
 }
 
 const MAX_PENDING: usize = 64;
+const MAX_HOLES: usize = 64;
 const REASSEMBLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Reassembly {
@@ -198,29 +199,45 @@ impl Reassembly {
         if off == 0 {
             e.header = p[..ihl].to_vec();
         }
+        if e.header.len() + end > 0xffff || e.end.is_some_and(|t| e.header.len() + t > 0xffff) {
+            self.pending.remove(&key);
+            return None;
+        }
         if e.data.len() < end {
             e.data.resize(end, 0);
         }
         e.data[off..end].copy_from_slice(piece);
+        // Coalesce overlapping/adjacent ranges so duplicate fragments can't grow `have` unboundedly.
+        if e.have.len() >= MAX_HOLES {
+            self.pending.remove(&key);
+            return None;
+        }
         e.have.push((off, end));
+        e.have.sort_unstable();
+        let mut merged: usize = 0;
+        for i in 1..e.have.len() {
+            let (a, b) = e.have[i];
+            if a <= e.have[merged].1 {
+                e.have[merged].1 = e.have[merged].1.max(b);
+            } else {
+                merged += 1;
+                e.have[merged] = (a, b);
+            }
+        }
+        e.have.truncate(merged + 1);
         if !more {
             e.end = Some(end);
         }
         let total = e.end?;
-        e.have.sort_unstable();
-        let mut reach = 0;
-        for &(a, b) in &e.have {
-            if a > reach {
-                return None;
-            }
-            reach = reach.max(b);
-        }
-        if reach < total {
+        if e.have.first().is_none_or(|&(a, b)| a != 0 || b < total) {
             return None;
         }
         let e = self.pending.remove(&key)?;
         let mut whole = e.header;
         let len = whole.len() + total;
+        if len > 0xffff || total > e.data.len() {
+            return None;
+        }
         whole[2..4].copy_from_slice(&(len as u16).to_be_bytes());
         whole[6] = 0;
         whole[7] = 0;
@@ -270,5 +287,53 @@ impl Dests {
             }
         }
         all.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_frag(ihl: usize, id: u16, off_bytes: usize, more: bool, payload: &[u8]) -> Vec<u8> {
+        let total = ihl + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x40 | ((ihl / 4) as u8);
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[4..6].copy_from_slice(&id.to_be_bytes());
+        let frag = ((off_bytes / 8) as u16) | if more { 0x2000 } else { 0 };
+        p[6..8].copy_from_slice(&frag.to_be_bytes());
+        p[9] = 17; // UDP
+        p[12..16].copy_from_slice(&[10, 7, 0, 2]);
+        p[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        p[ihl..].copy_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn reassembly_rejects_ihl_options_u16_overflow() {
+        let mut r = Reassembly::default();
+        // Second fragment has ihl=20 and ends at 65515 (fits with 20-byte header).
+        let f2 = make_frag(20, 42, 65504, false, &[0xAA; 11]);
+        assert!(r.add(&f2, 20).is_none());
+        // First fragment has ihl=60 (IPv4 options): 60 + 65515 = 65575 > 65535.
+        let f1 = make_frag(60, 42, 0, true, &vec![0xBB; 65472]);
+        assert!(r.add(&f1, 60).is_none());
+        assert!(r.pending.is_empty());
+    }
+
+    #[test]
+    fn reassembly_coalesces_duplicate_fragments() {
+        let mut r = Reassembly::default();
+        let f1 = make_frag(20, 7, 0, true, &[1u8; 16]);
+        for _ in 0..200 {
+            assert!(r.add(&f1, 20).is_none());
+        }
+        let pending = r.pending.values().next().unwrap();
+        assert_eq!(pending.have, vec![(0, 16)]);
+        let f2 = make_frag(20, 7, 16, false, &[2u8; 8]);
+        let whole = r.add(&f2, 20).expect("reassembled");
+        assert_eq!(whole.len(), 20 + 24);
+        assert_eq!(&whole[20..36], &[1u8; 16]);
+        assert_eq!(&whole[36..44], &[2u8; 8]);
     }
 }

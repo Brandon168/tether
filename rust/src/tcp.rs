@@ -103,6 +103,8 @@ pub struct Tcp {
     dialing: usize,
     /// The connections that aren't parked, the ones pump_all looks at.
     awake: Vec<usize>,
+    /// Reusable copy of `awake` for `pump_all` so it doesn't allocate per poll iteration.
+    awake_scratch: Vec<usize>,
     /// Buffer bytes added since the last tick: what the footprint may not show yet, since a
     /// buffer's pages count once they're written.
     pending: usize,
@@ -498,12 +500,15 @@ impl Core {
     pub fn pump_all(&mut self) -> bool {
         let mut changed = false;
         let now = Instant::now();
-        let ids = self.tcp.awake.clone();
-        for id in ids {
+        let mut ids = std::mem::take(&mut self.tcp.awake_scratch);
+        ids.clear();
+        ids.extend_from_slice(&self.tcp.awake);
+        for &id in &ids {
             if self.tcp.conns.contains(id) {
                 changed |= self.pump(id, now);
             }
         }
+        self.tcp.awake_scratch = ids;
         changed
     }
 
@@ -538,6 +543,10 @@ impl Core {
                 Ok(n) => (n, Ok(n)),
                 Err(e) => (0, Err(e)),
             }) {
+                Ok(Ok(0)) => {
+                    failed = true;
+                    break;
+                }
                 Ok(Ok(n)) => {
                     self.up += n as u64;
                     moved[0] += n;
@@ -641,6 +650,10 @@ impl Core {
         let mut done = false;
         while d.off < d.pending.len() {
             match d.stream.write(&d.pending[d.off..]) {
+                Ok(0) => {
+                    done = true;
+                    break;
+                }
                 Ok(n) => {
                     d.off += n;
                     self.up += n as u64;

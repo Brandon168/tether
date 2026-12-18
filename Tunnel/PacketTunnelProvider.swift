@@ -38,6 +38,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 RunRecord.stopped(reason: reason.rawValue)
+                TetherWGSetSpeedTestHandler(nil)
+                Self.current = nil
                 self.server?.stop()
                 self.timer?.cancel()
                 self.monitor.cancel()

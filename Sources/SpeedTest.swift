@@ -64,6 +64,7 @@ enum SpeedTest {
 
     /// One run over cellular, logged to Console as "speedtest: <source> ...".
     static func run(streams: Int, source: String) async -> Result {
+        let streams = max(1, min(streams, 16))
         let bytes = min(total / streams, perStream)
         let started = Date(), cpuBefore = processCPU()
         let legs = await withTaskGroup(of: Leg.self) { group in
@@ -142,7 +143,8 @@ enum SpeedTest {
     /// For NEPacketTunnelProvider.handleAppMessage. Answers both ways: the reply, and the shared
     /// file with a Darwin notification.
     static func handle(_ message: Data, reply: ((Data?) -> Void)?) -> Bool {
-        guard let request = try? JSONDecoder().decode(Request.self, from: message) else { return false }
+        guard let request = try? JSONDecoder().decode(Request.self, from: message),
+              (1...16).contains(request.streams) else { return false }
         Task.detached {
             var result = await run(streams: request.streams, source: "Extension")
             result.id = request.id
@@ -230,13 +232,18 @@ enum SpeedTest {
             }
         }
 
+        private static let maxHeader = 16 * 1024
+
         private func take(_ data: Data) {
             guard !headerDone else {
                 body += data.count
                 return
             }
             header.append(data)
-            guard let end = header.range(of: Data("\r\n\r\n".utf8)) else { return }
+            guard let end = header.range(of: Data("\r\n\r\n".utf8)) else {
+                if header.count > Self.maxHeader { finish("header too large") }
+                return
+            }
             headerDone = true
             body = header.count - end.upperBound
             let lines = String(decoding: header[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
